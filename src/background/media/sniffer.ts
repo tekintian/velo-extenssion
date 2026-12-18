@@ -1303,8 +1303,10 @@ async function processM3u8InBackground(m3u8Url: string, tabId: number, sniffedHe
         const tab = await chrome.tabs.get(tabId)
         pageTitle = tab?.title?.trim() || ''
       } catch { /* ignore */ }
-      try {
-        if (hasCleaned && result && 'cleaned' in result && typeof result.cleaned === 'string') {
+      // cleanedReady 必须与落盘结果同源：未落盘就下发下载入口，点击只会报「无待下载」
+      let cleanedReady = false
+      if (hasCleaned && result && 'cleaned' in result && typeof result.cleaned === 'string') {
+        try {
           const ctx = {
             cleaned: result.cleaned,
             baseName,
@@ -1321,16 +1323,21 @@ async function processM3u8InBackground(m3u8Url: string, tabId: number, sniffedHe
           const all = (await persistentStorage.get<Record<string, typeof ctx>>(CLEANED_KEY)) ?? {}
           all[String(tabId)] = ctx
           await persistentStorage.set(CLEANED_KEY, all)
+          cleanedReady = true
+        } catch (e) {
+          logger.warn('[sniffer] persist cleaned context failed:', (e as Error).message)
         }
-
+      }
+      try {
         await chrome.tabs.sendMessage(tabId, {
           type: 'hlsFilterResult',
           adRanges: skipRanges,
           baseName,
           pageTitle,
           report: result.report,
+          cleanedReady,
         })
-        logger.info('[sniffer] hlsFilterResult broadcasted:', skipRanges.length, 'ranges, baseName:', baseName, 'pageTitle:', pageTitle ? pageTitle.slice(0, 40) : '(empty)')
+        logger.info('[sniffer] hlsFilterResult broadcasted:', skipRanges.length, 'ranges, baseName:', baseName, 'cleanedReady:', cleanedReady, 'pageTitle:', pageTitle ? pageTitle.slice(0, 40) : '(empty)')
       } catch (e) {
         logger.warn('[sniffer] broadcast hlsFilterResult failed:', (e as Error).message)
       }

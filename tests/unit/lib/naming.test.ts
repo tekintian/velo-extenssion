@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { extractBaseName, isBadName } from '@/lib/naming'
+import { extractBaseName, isBadName, resolveDownloadFileName } from '@/lib/naming'
 
 describe('naming', () => {
   describe('extractBaseName', () => {
@@ -128,6 +128,70 @@ describe('naming', () => {
       expect(isBadName('index.php')).toBe(true)
       expect(isBadName('index.html')).toBe(true)
       expect(isBadName('playlist.m3u8')).toBe(true)
+    })
+
+    it('中文泛化播放器标题返回 true', () => {
+      expect(isBadName('视频播放')).toBe(true)
+      expect(isBadName('视频播放器')).toBe(true)
+      expect(isBadName('播放视频')).toBe(true)
+      expect(isBadName('正在播放')).toBe(true)
+      expect(isBadName('视频加载中')).toBe(true)
+      expect(isBadName('加载中')).toBe(true)
+      expect(isBadName('高清播放')).toBe(true)
+      expect(isBadName('电影播放')).toBe(true)
+      expect(isBadName('在线视频')).toBe(true)
+    })
+
+    it('十六进制哈希名返回 true', () => {
+      expect(isBadName('d6be5c66a74ed4aa0b90a12fbdd5e352')).toBe(true)
+    })
+
+    it('真实站点标题不是坏名', () => {
+      expect(isBadName('之后3_电影_高清完整版在线观看-_影视窝')).toBe(false)
+    })
+  })
+
+  describe('resolveDownloadFileName', () => {
+    it('坏文件名回退到页面标题', () => {
+      expect(
+        resolveDownloadFileName({
+          fileName: '视频播放',
+          pageTitle: '之后3_电影_高清完整版在线观看-_影视窝',
+        }),
+      ).toBe('之后3_电影_高清完整版在线观看-_影视窝')
+    })
+
+    it('URL 末段技术名（index.m3u8 / playlist.m3u8）回退到页面标题', () => {
+      expect(resolveDownloadFileName({ fileName: 'index.m3u8', pageTitle: '我的电影 第一集' })).toBe('我的电影 第一集')
+      expect(resolveDownloadFileName({ fileName: 'playlist.m3u8', pageTitle: '我的电影 第一集' })).toBe('我的电影 第一集')
+    })
+
+    it('文件名与页面标题都坏时回退到 URL baseName', () => {
+      expect(
+        resolveDownloadFileName({
+          fileName: 'index.m3u8',
+          pageTitle: '正在播放',
+          url: 'https://cdn.example.com/movies/ep01/index.m3u8',
+        }),
+      ).toBe('movies_ep01')
+    })
+
+    it('正常文件名原样保留并清理非法字符', () => {
+      expect(resolveDownloadFileName({ fileName: '我的电影/第一集.mp4' })).toBe('我的电影_第一集.mp4')
+    })
+
+    it('无任何可用来源返回 undefined', () => {
+      expect(resolveDownloadFileName({})).toBeUndefined()
+    })
+
+    it('URL 兜底值也是技术名时返回 undefined', () => {
+      expect(
+        resolveDownloadFileName({
+          fileName: '视频播放',
+          pageTitle: '正在播放',
+          url: 'not-a-url',
+        }),
+      ).toBeUndefined()
     })
   })
 })

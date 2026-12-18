@@ -338,6 +338,7 @@ export function registerHlsHandlers(): void {
         // 下载/推送链路：独立用投递模式算一次清洗结果，失败不影响播放
         // master 情况必须基于已下钻的实际媒体列表，否则下载到的仍是只有变体索引的主列表。
         // mediaText/mediaUrl 已在上方一次性解析，此处不再重复下钻拉取变体。
+        let cleanedReady = false
         if (adRanges.length > 0) {
           try {
             const dlCfg = await buildConfig(
@@ -358,7 +359,7 @@ export function registerHlsHandlers(): void {
                 detectedAt: Date.now(),
                 playback: 'original',
               }
-              await persistCleanedContext(_sender.tab.id, ctx)
+              cleanedReady = await persistCleanedContext(_sender.tab.id, ctx)
             }
             try {
               await recordStats(dlResult.report as { ads: number; adDuration: number; contentDuration: number; appliedRule?: { id: string } | null }, pageHost)
@@ -371,17 +372,23 @@ export function registerHlsHandlers(): void {
         }
 
         // 广播 hlsFilterResult 给 player-panel（下载按钮 + AdSkipper 区间）
-        try {
-          await chrome.tabs.sendMessage(_sender.tab.id, {
-            type: 'hlsFilterResult',
-            adRanges,
-            baseName,
-            pageTitle,
-            report: resolved.report,
-          })
-          logger.info('[hls] hlsFilterResult broadcasted, ranges:', adRanges.length, 'baseName:', baseName)
-        } catch {
-          // player-panel 未注入 — 忽略
+        // 下载入口（cleanedReady）与上下文持久化必须同源：未落盘就下发按钮，
+        // 用户点击只会得到「无待下载的 cleaned m3u8」——宁可不展示入口，也不能展示死入口。
+        // 无广告（adRanges 为空且无 cleaned）时整体不广播，与嗅探器链路保持一致。
+        if (adRanges.length > 0 || cleanedReady) {
+          try {
+            await chrome.tabs.sendMessage(_sender.tab.id, {
+              type: 'hlsFilterResult',
+              adRanges,
+              baseName,
+              pageTitle,
+              report: resolved.report,
+              cleanedReady,
+            })
+            logger.info('[hls] hlsFilterResult broadcasted, ranges:', adRanges.length, 'baseName:', baseName, 'cleanedReady:', cleanedReady)
+          } catch {
+            // player-panel 未注入 — 忽略
+          }
         }
       }
 
@@ -728,9 +735,10 @@ export function registerHlsHandlers(): void {
 
   // popup 查询当前 tab 最近检测信息
   // playback：当前页面是否物理剔除了广告分片（true=播放器时间轴已不含广告，无需 seek）
-  registerHandler<{ tabId: number }>('getLastDetect', async (message) => {
+  registerHandler<{ tabId: number }>('getLastDetect', async (message, sender) => {
     const { tabId } = message.payload
-    const ctx = await loadCleanedContext(tabId)
+    const effectiveTabId = tabId && tabId > 0 ? tabId : (sender.tab?.id ?? 0)
+    const ctx = await loadCleanedContext(effectiveTabId)
     if (!ctx) return null
     const playback = ctx.playback === 'cleaned' ? 'cleaned' : 'original'
     return { report: ctx.report, baseUrl: ctx.baseUrl, playback }
@@ -739,9 +747,12 @@ export function registerHlsHandlers(): void {
   // === 阶段 3: m3u8 下载（ts→绝对地址已由 rebuildPlaylist 处理）===
   registerHandler<{ tabId: number; fileName?: string }>('downloadCleanedM3u8', async (message, sender) => {
     const { tabId, fileName: payloadFileName } = message.payload
-    const ctx = await loadCleanedContext(tabId)
+    // tabId 兜底：content script 的 getCurrentTabId 失败时会传 0/undefined，
+    // 直接用 sender.tab.id（消息来自该 tab 的页面），否则必然查不到 cleaned 上下文
+    const effectiveTabId = tabId && tabId > 0 ? tabId : (sender.tab?.id ?? 0)
+    const ctx = await loadCleanedContext(effectiveTabId)
     if (!ctx || !ctx.cleaned) {
-      return { ok: false as const, error: '无待下载的 cleaned m3u8（先触发视频检测）' }
+      return { ok: false as const, error: i18n('cleaned_not_ready') }
     }
 
     try {
@@ -751,7 +762,7 @@ export function registerHlsHandlers(): void {
       let rootTabUrl = ''
       let rootTabTitle = ''
       try {
-        const rootTab = await chrome.tabs.get(tabId)
+        const rootTab = await chrome.tabs.get(effectiveTabId)
         rootTabUrl = rootTab?.url || ''
         rootTabTitle = rootTab?.title || ''
       } catch { /* ignore */ }
@@ -766,7 +777,7 @@ export function registerHlsHandlers(): void {
       } catch { /* ignore */ }
       let requestHeaders: Record<string, string> | undefined
       try {
-        const items = getMediaItems(tabId)
+        const items = getMediaItems(effectiveTabId)
         const m3u8Item = items.find((i) => i.ext === 'm3u8' || i.ext === 'm3u')
         if (m3u8Item?.requestHeaders && Object.keys(m3u8Item.requestHeaders).length > 0) {
           requestHeaders = m3u8Item.requestHeaders
@@ -779,7 +790,7 @@ export function registerHlsHandlers(): void {
 
       const candidates: string[] = []
       let debug = ''
-      debug += `[resolveName] payloadFileName=${JSON.stringify(payloadFileName)}, pageUrl=${pageUrl}, tabId=${tabId}\n`
+      debug += `[resolveName] payloadFileName=${JSON.stringify(payloadFileName)}, pageUrl=${pageUrl}, tabId=${effectiveTabId}\n`
       debug += `  rootTabUrl=${JSON.stringify(rootTabUrl)}\n  iframeUrl=${JSON.stringify(iframeUrl)}\n  rootTabTitle=${JSON.stringify(rootTabTitle)}\n`
 
       // ① Content Script 传来的文件名
@@ -882,6 +893,9 @@ export function registerHlsHandlers(): void {
       debug += `  ⑤ baseName fallback: ${friendlyName} (fromUrl=${friendlyFromUrl})\n`
       friendlyName = sanitize(friendlyName)
       if (friendlyFromUrl && friendlyName.length > 50) friendlyName = friendlyName.slice(-50)
+      // URL/baseName 兜底值同样可能是技术名（lzm3u8 / 哈希 / 空），再兜一层固定名，
+      // 避免生成「.m3u8」「_noads.mp4」这类无法区分的文件
+      if (isBadName(friendlyName)) friendlyName = 'velo_video'
       debug += `  → FINAL friendlyName: ${friendlyName}\n`
       logger.info('[resolveName]', debug)
 
@@ -1072,14 +1086,21 @@ export function registerHlsHandlers(): void {
   })
 }
 
-/** 持久化 cleaned m3u8 上下文（per-tab） */
-export async function persistCleanedContext(tabId: number, ctx: CleanedContext): Promise<void> {
+/**
+ * 持久化 cleaned m3u8 上下文（per-tab）
+ *
+ * @returns 是否落盘成功。调用方必须据此决定是否下发下载入口：
+ *          落盘失败仍展示按钮，用户点击只会得到「无待下载的 cleaned m3u8」。
+ */
+export async function persistCleanedContext(tabId: number, ctx: CleanedContext): Promise<boolean> {
   try {
     const all = (await persistentStorage.get<Record<string, CleanedContext>>(CLEANED_KEY)) ?? {}
     all[String(tabId)] = ctx
     await persistentStorage.set(CLEANED_KEY, all)
+    return true
   } catch (e) {
     logger.warn('[hls] persistCleanedContext failed:', (e as Error).message)
+    return false
   }
 }
 

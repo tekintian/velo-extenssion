@@ -941,6 +941,7 @@ export default defineContentScript({
         type?: string
         baseName?: string
         pageTitle?: string
+        cleanedReady?: boolean
         report?: { ads?: number }
         url?: string
         visible?: boolean
@@ -967,11 +968,16 @@ export default defineContentScript({
       }
 
       // HLS 过滤结果 → 更新所有 panel 的 ad-filter 信息
+      // cleanedReady=false 表示 background 没有可下载的 cleaned m3u8（无广告或落盘失败），
+      // 此时不能展示 ad-filtered 下载行，否则点击必然报「无待下载的 cleaned m3u8」
       if (msg.type === 'hlsFilterResult' && msg.baseName) {
+        if (!msg.cleanedReady) return false
         for (const panel of panels.values()) {
           panel.hasAdFiltered = true
           panel.adFilterBaseName = msg.baseName ?? ''
-          if (msg.pageTitle) panel.adFilterPageTitle = msg.pageTitle
+          // 页面标题也可能是播放器壳标题（「视频播放」/「正在播放」），
+          // 存进去会同时污染面板展示与下载文件名，这里只接受有信息量的标题
+          if (msg.pageTitle && !isBadName(msg.pageTitle)) panel.adFilterPageTitle = msg.pageTitle
         }
         refreshMediaItems()
       }

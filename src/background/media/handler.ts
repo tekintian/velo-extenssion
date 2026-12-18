@@ -16,6 +16,7 @@ import { PushUnconfirmedError } from '@/background/push-client'
 import { clearMediaItems, getMediaItems, startSniffer, stopSniffer, isSnifferRunning, addMediaItemExternal, pairDashItems } from './sniffer'
 import { getDownloadConfig, sendToDownloadClient, setDownloadConfig, sendToVeloDash, getPushClient, buildVeloHeaders } from './download-client'
 import { loadCleanedContext, type CleanedContext } from '@/background/hls/handler'
+import { resolveDownloadFileName } from '@/lib/naming'
 import type { DownloadClientConfig } from './types'
 import { DEFAULT_DOWNLOAD_CONFIG } from './types'
 import {
@@ -58,6 +59,12 @@ async function dispatchCleanedM3u8(
   const { fileName, pageUrl, requestHeaders, cookieUrl } = opts
   const cfg = await getDownloadConfig()
   const finalPageUrl = pageUrl || ctx.baseUrl || ''
+  // 文件名统一校验：坏名字（播放器壳标题/哈希名）回退到页面标题 → URL baseName
+  const finalName = resolveDownloadFileName({
+    fileName,
+    pageTitle: ctx.pageTitle,
+    url: ctx.baseUrl,
+  }) ?? ctx.baseName ?? 'cleaned'
   let cookies = ''
   try {
     const cookieList = await chrome.cookies.getAll({ url: cookieUrl || ctx.baseUrl })
@@ -75,7 +82,7 @@ async function dispatchCleanedM3u8(
     base_url: ctx.baseUrl,
     headers,
     options: {
-      filename: fileName || ctx.pageTitle || ctx.baseName || 'cleaned',
+      filename: finalName,
       output_dir: undefined as string | undefined,
       merge_format: 'ts',
       extra_headers: undefined as Record<string, string> | undefined,
@@ -115,16 +122,16 @@ async function dispatchCleanedM3u8(
     for (const b of bytes) bin += String.fromCharCode(b)
     const b64 = btoa(bin)
     const dataUrl = `data:application/vnd.apple.mpegurl;base64,${b64}`
-    const m3u8OutName = `${fileName || ctx.pageTitle || ctx.baseName || 'cleaned'}_cleaned.m3u8`
+    const m3u8OutName = `${finalName}_cleaned.m3u8`
     const { materializeDataUrl, sendToAria2 } = await import('./download-client')
     const materialized = await materializeDataUrl(dataUrl, m3u8OutName)
     if (!materialized.ok) return { success: false, message: materialized.error }
-    const r = await sendToAria2(materialized.fileUrl, `${fileName || ctx.pageTitle || 'cleaned'}_noads.ts`, cfg, downloadExtra, true)
+    const r = await sendToAria2(materialized.fileUrl, `${finalName}_noads.ts`, cfg, downloadExtra, true)
     return { success: r.success, message: r.message }
   }
   if (cfg.client === 'velo') {
     const { sendToVeloM3u8 } = await import('./download-client')
-    const r = await sendToVeloM3u8(ctx.cleaned, ctx.baseUrl, fileName || ctx.pageTitle, cfg, downloadExtra)
+    const r = await sendToVeloM3u8(ctx.cleaned, ctx.baseUrl, finalName, cfg, downloadExtra)
     return {
       success: r.success,
       ...(r.queued ? { queued: true } : {}),
@@ -140,7 +147,7 @@ async function dispatchCleanedM3u8(
     const b64 = btoa(bin)
     const dataUrl = `data:application/vnd.apple.mpegurl;base64,${b64}`
     const { sendToNdm } = await import('./download-client')
-    const r = await sendToNdm(dataUrl, fileName || ctx.pageTitle, cfg, downloadExtra)
+    const r = await sendToNdm(dataUrl, finalName, cfg, downloadExtra)
     return { success: r.success, message: r.message }
   }
   // native 模式：浏览器原生下载（仅在无 PushClient 且 cfg.client=native 时到达）
@@ -149,7 +156,7 @@ async function dispatchCleanedM3u8(
   for (const b of bytes) bin += String.fromCharCode(b)
   const b64 = btoa(bin)
   const dataUrl = `data:application/vnd.apple.mpegurl;base64,${b64}`
-  await chrome.downloads.download({ url: dataUrl, filename: `${fileName || ctx.pageTitle || 'cleaned'}_cleaned.m3u8`, saveAs: false })
+  await chrome.downloads.download({ url: dataUrl, filename: `${finalName}_cleaned.m3u8`, saveAs: false })
   return { success: true }
 }
 

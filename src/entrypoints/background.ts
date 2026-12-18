@@ -382,10 +382,12 @@ async function veloProcessM3u8(
     // 跨域 CDN 场景下，m3u8 的 origin 是 CDN 源而非观看页源，
     // 导致 buildVeloHeaders 提取的 Origin/Referer 错误，服务器校验失败 403
     let pageUrl = m3u8Url
+    let pageTitle = ''
     if (tabId > 0) {
       try {
         const tab = await chrome.tabs.get(tabId)
         if (tab.url) pageUrl = tab.url
+        pageTitle = tab.title?.trim() || ''
       } catch { /* ignore，回退到 m3u8Url */ }
     }
 
@@ -508,13 +510,9 @@ async function veloProcessM3u8(
     if ('cleaned' in resolved && typeof resolved.cleaned === 'string' && tabId > 0) {
       const baseName = extractBaseName(mediaUrl)
       const adRanges = 'adRanges' in resolved ? resolved.adRanges : []
-      let pageTitle = ''
-      try {
-        const tab = await chrome.tabs.get(tabId)
-        pageTitle = tab?.title?.trim() || ''
-      } catch { /* ignore */ }
 
       // 持久化 cleaned context（供下载按钮用，对齐 NDM _lastCleaned + _persistCtx）
+      let cleanedReady = false
       try {
         const ctx = {
           cleaned: resolved.cleaned,
@@ -532,11 +530,13 @@ async function veloProcessM3u8(
         const all = (await persistentStorage.get<Record<string, typeof ctx>>(CLEANED_KEY)) ?? {}
         all[String(tabId)] = ctx
         await persistentStorage.set(CLEANED_KEY, all)
+        cleanedReady = true
       } catch (e) {
         logger.warn('[velo] persist cleaned context failed:', (e as Error).message)
       }
 
       // 广播 hlsFilterResult 给 badge（显示下载按钮 + AdSkipper）
+      // cleanedReady 与落盘结果同源：未落盘时 badge / player-panel 不展示下载入口
       try {
         await chrome.tabs.sendMessage(tabId, {
           type: 'hlsFilterResult',
@@ -544,8 +544,9 @@ async function veloProcessM3u8(
           baseName,
           pageTitle,
           report: resolved.report,
+          cleanedReady,
         })
-        logger.info('[velo][DIAG-3] hlsFilterResult sent:', adRanges?.length ?? 0, 'ad ranges, baseName:', baseName)
+        logger.info('[velo][DIAG-3] hlsFilterResult sent:', adRanges?.length ?? 0, 'ad ranges, baseName:', baseName, 'cleanedReady:', cleanedReady)
       } catch (e) {
         logger.warn('[velo][DIAG-3FAIL] hlsFilterResult send failed, tabId:', tabId, 'baseName:', baseName, 'err:', (e as Error).message)
       }
@@ -565,9 +566,11 @@ async function veloProcessM3u8(
       headers: sniffedHeaders ?? {},
     }
 
-    const pushExtra: { pageUrl: string; cookies?: string; requestHeaders?: Record<string, string> } = {
+    const pushExtra: { pageUrl: string; title?: string; cookies?: string; requestHeaders?: Record<string, string> } = {
       pageUrl,
     }
+    // 页面标题随推送一起下发：桌面端命名不能用 URL 末段（index.m3u8 这类技术名）
+    if (pageTitle) pushExtra.title = pageTitle
     if (fetchHeaders['Cookie']) pushExtra.cookies = fetchHeaders['Cookie']
     if (sniffedHeaders) pushExtra.requestHeaders = sniffedHeaders
 

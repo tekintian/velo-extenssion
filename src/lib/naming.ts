@@ -15,17 +15,18 @@
  * 修改时只需改这一处。
  */
 const BAD_SEG_RE =
-  /^(?:index|home|homepage|main|default|start|top|bottom|left|right|middle|center|content|body|page|p|menu|header|footer|sidebar|aside|section|wrapper|container|app|root|layout|component|video|player|online|play|h5|web|mixed|playlist|master|vod|hls|dash|audio|segment|segments|ts|m3u8|mp4|flv|3gp|img|images|image|photo|pic|thumb|thumbnail|cdn|static|public|assets|resource|resources|file|files|stream|streams|media|live|origin|backup|temp|tmp|cache|downloads|download|upload|uploads|api|admin|user|login|register|auth|profile|search|list|all|new|create|edit|delete|update|view|show|add|remove)$/i
+  /^(?:index|home|homepage|main|default|start|top|bottom|left|right|middle|center|content|body|page|p|menu|header|footer|sidebar|aside|section|wrapper|container|app|root|layout|component|video|player|online|play|h5|web|mixed|playlist|master|vod|hls|dash|audio|segment|segments|ts|m3u8|mp4|flv|3gp|img|images|image|photo|pic|thumb|thumbnail|cdn|static|public|assets|resource|resources|file|files|stream|streams|media|live|origin|backup|temp|tmp|cache|downloads|download|upload|uploads|api|admin|user|login|register|auth|profile|search|list|all|new|create|edit|delete|update|view|show|add|remove|[0-9a-f]{16,})$/i
 
 /**
  * 无意义文件名（含无标题/未知/test/纯数字/纯符号等，比 BAD_SEG_RE 更宽）
  *
- * 仅 hls/handler.ts:385 使用，用于识别"无信息量文件名"并回退到 baseName。
+ * 用于识别"无信息量文件名"（hls/handler.ts 下载命名、badge / player-panel 的
+ * 标题校验、download-client 的推送文件名兜底），命中则回退到页面标题或 baseName。
  * 在 BAD_SEG_RE 基础上扩展：无标题/untitled/unknown/test/demo/sample/example +
- * 4~6 位纯数字 + 纯符号串。
+ * 4~6 位纯数字 + 纯符号串 + 16 位以上十六进制哈希名 + 播放器壳页面标题（播放器/视频播放/正在播放/加载中 等）。
  */
 const BAD_NAME_RE =
-  /^(?:(?:[a-z0-9_-]+)\s*player|index|home|homepage|main|default|start|top|bottom|left|right|middle|center|content|body|page|p|menu|header|footer|sidebar|aside|section|wrapper|container|app|root|layout|component|video|player|.*\s*播放器|播放器|在线播放|.*\.html|.*\.htm|.*\.php|.*\.m3u8|.*\.mp4|.*\.ts|online|play|h5|web|new\s*tab|无标题|untitled|unknown|test|demo|sample|example|mixed|playlist|master|vod|hls|dash|audio|segment|segments|ts|m3u8|mp4|flv|3gp|img|images|image|photo|pic|thumb|thumbnail|cdn|static|public|assets|resource|resources|file|files|stream|streams|media|live|origin|backup|temp|tmp|cache|tempfile|downloads|download|upload|uploads|api|admin|user|login|register|auth|profile|search|list|all|new|create|edit|delete|update|view|show|add|remove|[0-9]{4,6}|\/?[\s*_\-|·]+\/?)$/i
+  /^(?:(?:[a-z0-9_-]+)\s*player|index|home|homepage|main|default|start|top|bottom|left|right|middle|center|content|body|page|p|menu|header|footer|sidebar|aside|section|wrapper|container|app|root|layout|component|video|player|.*\s*播放器|播放器|在线播放|在线观看|视频播放|视频播放器|播放视频|正在播放|视频加载中|加载中|正在加载|高清播放|超清播放|蓝光播放|电影播放|影片播放|影视播放|视频页面|播放页面|在线视频|视频在线观看|视频在线播放|.*\.html|.*\.htm|.*\.php|.*\.m3u8|.*\.mp4|.*\.ts|online|play|h5|web|new\s*tab|无标题|untitled|unknown|test|demo|sample|example|mixed|playlist|master|vod|hls|dash|audio|segment|segments|ts|m3u8|mp4|flv|3gp|img|images|image|photo|pic|thumb|thumbnail|cdn|static|public|assets|resource|resources|file|files|stream|streams|media|live|origin|backup|temp|tmp|cache|tempfile|downloads|download|upload|uploads|api|admin|user|login|register|auth|profile|search|list|all|new|create|edit|delete|update|view|show|add|remove|[0-9a-f]{16,}|[0-9]{4,6}|\/?[\s*_\-|·]+\/?)$/i
 
 /**
  * 从 m3u8 URL 提取 baseName（剔除技术段，拼接所有有意义路径段）
@@ -74,4 +75,50 @@ export function isBadName(s: string | undefined): boolean {
   if (BAD_NAME_RE.test(t)) return true
   if (/^[^a-z\u4e00-\u9fa5]*$/i.test(t)) return true
   return false
+}
+
+/** 清理文件系统非法字符（保留扩展名） */
+function sanitizeFileName(s: string): string {
+  return s
+    .replace(/[\\/:*?"<>|\r\n\t]/g, '_')
+    .replace(/_{2,}/g, '_')
+    .trim()
+    .slice(0, 200)
+}
+
+/**
+ * 解析下载/推送用的最终文件名
+ *
+ * 优先级：调用方文件名 > 页面标题 > URL baseName。
+ *
+ * 播放器壳页面（dplayer.html / super.php?url=...）的 document.title 常是
+ * 「视频播放」「正在播放」「DPlayer播放器」这类无信息量名称，content script
+ * 在跨域 iframe 内也拿不到顶层标题，只能把坏名字传上来。因此推送前必须在这里
+ * 统一做一次 isBadName 校验：坏名字一律丢弃，回退到页面标题（顶层 tab title），
+ * 再回退到 URL 提取的 baseName，避免桌面端出现「视频播放_noads.mp4」这类文件。
+ *
+ * @example
+ *   resolveDownloadFileName({ fileName: '视频播放', pageTitle: '之后3_电影_高清完整版在线观看-_影视窝' })
+ *     → '之后3_电影_高清完整版在线观看-_影视窝'
+ *   resolveDownloadFileName({ fileName: 'index.m3u8', pageTitle: '', url: 'https://cdn.x.com/movies/ep01/index.m3u8' })
+ *     → 'movies_ep01'
+ */
+export function resolveDownloadFileName(opts: {
+  fileName?: string | undefined
+  pageTitle?: string | undefined
+  url?: string | undefined
+}): string | undefined {
+  const { fileName, pageTitle, url } = opts
+  // 扩展名参与 BAD_NAME_RE 匹配（.*\.mp4 / .*\.m3u8），会误伤「我的电影.mp4」这类
+  // 合法文件名，因此校验主体时先剥掉扩展名，通过后仍保留原文件名
+  const stem = fileName?.replace(/\.(mp4|m3u8|ts|flv|mkv|webm|mov|avi|m4v)$/i, '') ?? ''
+  if (stem && !isBadName(stem)) return sanitizeFileName(fileName!)
+  if (pageTitle && !isBadName(pageTitle)) return sanitizeFileName(pageTitle)
+  if (url) {
+    // extractBaseName 在路径全被剔除时会回退 hostname / 'video' 兜底值，
+    // 后者同样是无信息量名字，必须再校验一次，宁可返回 undefined 交给客户端自行命名
+    const base = extractBaseName(url)
+    if (!isBadName(base)) return base
+  }
+  return undefined
 }

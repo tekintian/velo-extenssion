@@ -54,7 +54,10 @@ function resolveBadgeFileName(): string | undefined {
     title = sanitize(title)
     if (!isBadName(title)) return title
   }
-  return extractBaseName(location.href)
+  // URL 兜底同样可能是技术名（纯数字路径 / 播放页 id），校验后再返回，
+  // 否则按钮会显示「12345-1-1」这类无信息量名字
+  const base = extractBaseName(location.href)
+  return isBadName(base) ? undefined : base
 }
 
 export default defineContentScript({
@@ -117,7 +120,7 @@ export default defineContentScript({
     // 监听 background 消息
     onMessageAddListener((message: unknown, _sender, sendResponse) => {
       if (!message || typeof message !== 'object') return false
-      const msg = message as { type?: string; report?: unknown; adRanges?: unknown; baseName?: string; pageTitle?: string; payload?: { visible?: boolean } }
+      const msg = message as { type?: string; report?: unknown; adRanges?: unknown; baseName?: string; pageTitle?: string; cleanedReady?: boolean; payload?: { visible?: boolean } }
       if (msg.type === 'hlsFilterReport') {
         handleReport(msg.report as { ads?: number; adDuration?: number; contentDuration?: number; appliedRule?: { name?: string } | null } | undefined)
       }
@@ -129,9 +132,15 @@ export default defineContentScript({
             msg.adRanges as Array<{ start: number; end: number; duration: number }>,
           )
         }
-        if (msg.baseName) {
-          const displayName = resolveBadgeFileName() ?? msg.pageTitle ?? msg.baseName
+        // 下载按钮只在 background 已落盘 cleaned m3u8 时展示：
+        // 未落盘时点击必然返回「无待下载的 cleaned m3u8（先触发视频检测）」，
+        // 展示死按钮比不展示更伤用户信任
+        if (msg.cleanedReady && msg.baseName) {
+          const title = msg.pageTitle && !isBadName(msg.pageTitle) ? msg.pageTitle : undefined
+          const displayName = resolveBadgeFileName() ?? title ?? msg.baseName
           showDownloadButton(displayName, (msg.report as { ads?: number } | undefined)?.ads ?? 0)
+        } else if (msg.baseName) {
+          console.info('[AdClear AdSkip][DIAG-4] cleanedReady=false, 不展示下载按钮, baseName:', msg.baseName)
         }
       }
       // SPA 路由变化 → 销毁所有 badge UI，等待新页面的 m3u8 检测重新创建

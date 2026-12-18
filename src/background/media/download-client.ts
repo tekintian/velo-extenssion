@@ -18,6 +18,7 @@ import type { DownloadClientConfig, HeaderForwardLevel } from './types'
 import type { MediaDescriptor } from '@/types'
 import { createPushClient, PushUnconfirmedError } from '@/background/push-client'
 import type { PushResult } from '@/background/push-client'
+import { resolveDownloadFileName } from '@/lib/naming'
 
 const DOWNLOAD_CONFIG_KEY = 'downloadClientConfig'
 
@@ -134,6 +135,9 @@ export async function sendToDownloadClient(
   const cfg = await getDownloadConfig()
   const pushClient = pushClientInstance
   const pushConnected = !!pushClient?.isConnected()
+  // 文件名统一校验：content script 可能传入播放器壳标题（「视频播放」/「正在播放」），
+  // 桌面端据此命名会得到无意义文件名，这里一律回退到页面标题 / URL baseName
+  const finalName = resolveDownloadFileName({ fileName, pageTitle: extra?.title, url })
 
   if (pushClient && (!extra?.autoHandoff || pushConnected)) {
     try {
@@ -150,7 +154,7 @@ export async function sendToDownloadClient(
         post_data: extra?.requestBody,
         headers,
         options: {
-          filename: fileName || extra?.title,
+          filename: finalName,
           output_dir: undefined as string | undefined,
           merge_format: isM3u8 ? cfg.mergeFormat : '',
           extra_headers: undefined as Record<string, string> | undefined,
@@ -191,7 +195,7 @@ export async function sendToDownloadClient(
   }
 
   if (extra?.autoHandoff && !isExternalClientConfigured(cfg)) {
-    const native = await sendToNative(url, fileName)
+    const native = await sendToNative(url, finalName)
     return {
       success: native.success,
       ...(native.success ? { nativeFallback: true } : {}),
@@ -202,14 +206,14 @@ export async function sendToDownloadClient(
   try {
     switch (cfg.client) {
       case 'aria2':
-        return await sendToAria2(url, fileName, cfg, extra)
+        return await sendToAria2(url, finalName, cfg, extra)
       case 'ndm':
-        return await sendToNdm(url, fileName, cfg, extra)
+        return await sendToNdm(url, finalName, cfg, extra)
       case 'velo': {
         if (!extra?.autoHandoff || pushConnected) {
-          return await sendToVelo(url, fileName, cfg, extra)
+          return await sendToVelo(url, finalName, cfg, extra)
         }
-        const native = await sendToNative(url, fileName)
+        const native = await sendToNative(url, finalName)
         return {
           success: native.success,
           ...(native.success ? { nativeFallback: true } : {}),
@@ -218,14 +222,14 @@ export async function sendToDownloadClient(
       }
       case 'native':
       default:
-        return await sendToNative(url, fileName)
+        return await sendToNative(url, finalName)
     }
   } catch (e) {
     const msg = (e as Error).message
     logger.warn('[download] send failed:', msg)
     // 自动接管兜底：外部客户端不可用时至少让浏览器把文件下下来
     if (extra?.autoHandoff) {
-      const native = await sendToNative(url, fileName)
+      const native = await sendToNative(url, finalName)
       return {
         success: native.success,
         ...(native.success ? { nativeFallback: true } : {}),
@@ -748,6 +752,8 @@ export async function sendToVeloM3u8(
     title?: string | undefined
   },
 ): Promise<VeloPushOutcome> {
+  // 与 sendToDownloadClient 同源校验：坏文件名（播放器壳标题/哈希名）一律回退
+  const finalName = resolveDownloadFileName({ fileName, pageTitle: extra?.title, url: baseUrl })
   const msg = {
     version: 1,
     token: '',
@@ -757,7 +763,7 @@ export async function sendToVeloM3u8(
     base_url: baseUrl || undefined,
     headers: buildVeloHeaders(extra, cfg.headerLevel),
     options: {
-      filename: fileName ?? undefined,
+      filename: finalName ?? undefined,
       output_dir: undefined as string | undefined,
       merge_format: _cachedConfig.mergeFormat ?? 'ts',
       extra_headers: undefined as Record<string, string> | undefined,
@@ -935,6 +941,8 @@ export async function sendToVeloDash(
     title?: string | undefined
   },
 ): Promise<VeloPushOutcome> {
+  // 与其它推送入口同源校验：DASH 场景 fileName 也可能来自 URL 末段 / 播放器壳标题
+  const finalName = resolveDownloadFileName({ fileName, pageTitle: extra?.title, url: videoUrl })
   const msg = {
     version: 1,
     token: '',
@@ -946,7 +954,7 @@ export async function sendToVeloDash(
     base_url: extra?.pageUrl || undefined,
     headers: buildVeloHeaders(extra, cfg.headerLevel),
     options: {
-      filename: fileName ?? undefined,
+      filename: finalName,
       output_dir: undefined as string | undefined,
       merge_format: 'mp4',
       extra_headers: undefined as Record<string, string> | undefined,
@@ -1002,7 +1010,13 @@ export async function pushHls(
   if (!pushClientInstance) {
     throw new Error('Push client not initialized')
   }
-  const fileName = buildFileName(descriptor)
+  // buildFileName 只取 URL 末段（index.m3u8 / playlist.m3u8 这类技术名），
+  // 必须再过一次统一校验：坏名回退页面标题 → URL 路径，避免桌面端出现 index_noads.mp4
+  const fileName = resolveDownloadFileName({
+    fileName: buildFileName(descriptor),
+    pageTitle: extra?.title,
+    url: descriptor.url,
+  })
   const level = _cachedConfig.headerLevel
   const msg = {
     action: 'push_m3u8' as const,
@@ -1034,7 +1048,12 @@ export async function pushNormal(
     throw new Error('Push client not initialized')
   }
   const isM3u8 = descriptor.contentType?.includes('mpegurl') || descriptor.ext === '.m3u8'
-  const fileName = buildFileName(descriptor)
+  // 同 pushHls：URL 末段（index.m3u8 / 哈希名）不是可用文件名，统一回退页面标题
+  const fileName = resolveDownloadFileName({
+    fileName: buildFileName(descriptor),
+    pageTitle: extra?.title,
+    url: descriptor.url,
+  })
   const level = _cachedConfig.headerLevel
   const msg = {
     action: 'push_normal' as const,
