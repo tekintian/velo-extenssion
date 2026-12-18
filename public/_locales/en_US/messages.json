@@ -390,6 +390,21 @@
   "options_description_label": {
     "message": "Description"
   },
+  "options_build_time_label": {
+    "message": "Build time"
+  },
+  "options_build_ref_label": {
+    "message": "Branch"
+  },
+  "options_build_profile_label": {
+    "message": "Build profile"
+  },
+  "options_build_profile_dev": {
+    "message": "Development"
+  },
+  "options_build_profile_build": {
+    "message": "Release"
+  },
   "options_extension_enabled": {
     "message": "Extension Master Switch"
   },
@@ -464,9 +479,6 @@
   },
   "options_merge_format_label": {
     "message": "Merge Format"
-  },
-  "options_auto_push_label": {
-    "message": "Auto Push (download automatically after sniffing)"
   },
   "options_save_config": {
     "message": "Save Config"
@@ -818,49 +830,8 @@
   "mse_detected_body": {
     "message": "This page uses MSE streaming; segment fingerprints have been recorded. See the in-page panel for downloads."
   },
-  "download_pushing": {
-    "message": "⏳ Download intercepted, sending to $CLIENT$: $FILE$",
-    "placeholders": {
-      "CLIENT": {
-        "content": "$1"
-      },
-      "FILE": {
-        "content": "$2"
-      }
-    }
-  },
-  "download_pushed_success": {
-    "message": "✓ Sent to $CLIENT$ for download: $FILE$",
-    "placeholders": {
-      "CLIENT": {
-        "content": "$1"
-      },
-      "FILE": {
-        "content": "$2"
-      }
-    }
-  },
-  "download_pushed_failed": {
-    "message": "✗ Failed to push to $CLIENT$: $ERROR$ — falling back to the browser's native download",
-    "placeholders": {
-      "CLIENT": {
-        "content": "$1"
-      },
-      "ERROR": {
-        "content": "$2"
-      }
-    }
-  },
   "download_queued": {
     "message": "velo is not connected; the task was added to velo's offline queue and will be sent automatically after reconnection (the browser will NOT download it)"
-  },
-  "download_native_fallback": {
-    "message": "velo is not connected; falling back to the browser's native download: $FILE$",
-    "placeholders": {
-      "FILE": {
-        "content": "$1"
-      }
-    }
   },
   "push_unconfirmed": {
     "message": "Sent but no confirmation from velo (check the velo task list first to avoid duplicate downloads)"

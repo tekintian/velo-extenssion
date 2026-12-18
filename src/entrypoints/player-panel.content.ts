@@ -994,11 +994,6 @@ export default defineContentScript({
         showToast(`📡 检测到 MSE 流媒体 (${mt || 'unknown mime'})`, 'info')
       }
 
-      // 非媒体下载被扩展接管 → 页面内下载状态提示（pending/success/failed）
-      if (msg.type === 'downloadPushed') {
-        showDownloadPushedToast(msg.payload)
-      }
-
       // task #15: alert() 3 步排查引导
       if (msg.type === 'veloConnectionFailed') {
         showConnectionFailureAlert()
@@ -1151,61 +1146,6 @@ export default defineContentScript({
           setTimeout(() => toast.remove(), 200)
         }, durationMs)
       }
-    }
-
-    /**
-     * 非媒体下载接管提示（对齐 NDM 的下载状态反馈）
-     *
-     * 背景：用户点击下载链接后，请求被 sniffer 接管并推送桌面端，
-     * 浏览器原生下载条目被取消，页面本身毫无变化，用户无法判断下载是否开始。
-     * background 通过 downloadPushed 消息推送各阶段状态：
-     *   - pending: 已接管，正在发送到客户端（通常毫秒级后被 success/failed 替换，
-     *              10s 兜底超时防止 service worker 被回收导致提示常驻）
-     *   - queued: 客户端离线，已进入离线队列，恢复连接后自动补发
-     *   - pending_confirm: velo 已收到，等待用户在 velo 界面确认后才建任务
-     *   - unconfirmed: 已发出但未收到回执（结果未知，勿重复点击，检查 velo 任务列表）
-     *   - success: 发送成功（4s 后自动消失）
-     *   - failed:  发送失败，浏览器原生下载已恢复（5s 后自动消失）
-     *
-     * @param payload 推送状态载荷
-     */
-    function showDownloadPushedToast(
-      payload: {
-        status?: 'pending' | 'success' | 'queued' | 'pending_confirm' | 'unconfirmed' | 'failed' | 'native'
-        fileName?: string
-        client?: string
-        message?: string
-      } | undefined,
-    ): void {
-      if (!payload) return
-      const client = payload.client || 'velo'
-      const fileName = payload.fileName || ''
-      if (payload.status === 'pending') {
-        showToast(i18n('download_pushing', [client, fileName]), 'info', 10000)
-        return
-      }
-      if (payload.status === 'success') {
-        showToast(i18n('download_pushed_success', [client, fileName]), 'success', 4000)
-        return
-      }
-      if (payload.status === 'native') {
-        showToast(i18n('download_native_fallback', [fileName]), 'info', 6000)
-        return
-      }
-      if (payload.status === 'queued') {
-        showToast(i18n('download_queued'), 'info', 6000)
-        return
-      }
-      if (payload.status === 'pending_confirm') {
-        showToast(i18n('push_pending_confirm'), 'info', 6000)
-        return
-      }
-      if (payload.status === 'unconfirmed') {
-        showToast(i18n('push_unconfirmed'), 'info', 8000)
-        return
-      }
-      const reason = payload.message ? ` — ${payload.message}` : ''
-      showToast(`${i18n('download_pushed_failed', [client, fileName])}${reason}`, 'error', 5000)
     }
 
     /**

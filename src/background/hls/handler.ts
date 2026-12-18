@@ -911,8 +911,8 @@ export function registerHlsHandlers(): void {
       logger.info('[resolveName]', debug)
 
       const m3u8OutName = `${friendlyName}_cleaned.m3u8`
-      // 合并格式统一取用户配置（与 pushHls / dispatchCleanedM3u8 同源），
-      // 避免同一条 cleaned m3u8 从页面下载是 mp4、自动推送却是 ts。
+      // 合并格式统一取用户配置（与 dispatchCleanedM3u8 同源），
+      // 避免同一条 cleaned m3u8 在不同入口下载得到不同扩展名。
       // 后缀统一用 _cleaned：badge 按钮展示的就是「xxx_cleaned.m3u8」，
       // 桌面端落盘名必须是同一个 stem，只按合并格式换扩展名
       const mergeExt = cfg.mergeFormat === 'mp4' ? 'mp4' : cfg.mergeFormat === 'mkv' ? 'mkv' : 'ts'

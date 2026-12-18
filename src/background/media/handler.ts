@@ -93,7 +93,7 @@ async function dispatchCleanedM3u8(
     options: {
       filename: finalName,
       output_dir: undefined as string | undefined,
-      // 与 sendToVeloM3u8 / pushHls 保持一致：合并格式取用户配置，
+      // 与 sendToVeloM3u8 保持一致：合并格式取用户配置，
       // 否则同一条 cleaned m3u8 从页面下载是 .ts、从 popup 下载是 .mp4
       merge_format: cfg.mergeFormat,
       extra_headers: undefined as Record<string, string> | undefined,
@@ -438,7 +438,6 @@ export function registerMediaHandlers(): void {
       ndmUrl: cfg.ndmUrl || DEFAULT_DOWNLOAD_CONFIG.ndmUrl,
       headerLevel: cfg.headerLevel ?? DEFAULT_DOWNLOAD_CONFIG.headerLevel,
       mergeFormat: cfg.mergeFormat ?? DEFAULT_DOWNLOAD_CONFIG.mergeFormat,
-      autoPush: cfg.autoPush ?? DEFAULT_DOWNLOAD_CONFIG.autoPush,
     })
     logger.info('[media] download config saved:', cfg.client)
     return { success: true as const }

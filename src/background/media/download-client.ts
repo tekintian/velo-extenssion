@@ -59,27 +59,6 @@ export async function setDownloadConfig(cfg: DownloadClientConfig): Promise<void
 }
 
 /**
- * 是否配置了外部下载客户端（aria2 / ndm / velo）
- *
- * 默认配置即 `client: 'velo'`，但用户从未配对桌面端时 velo 并不存在。
- * 自动接管场景要区分「真的配置了外部客户端」与「只是默认值占位」，
- * 后者必须回退浏览器原生下载。
- */
-function isExternalClientConfigured(cfg: DownloadClientConfig): boolean {
-  switch (cfg.client) {
-    case 'aria2':
-      return !!cfg.rpcUrl
-    case 'ndm':
-      return !!cfg.ndmUrl
-    case 'velo':
-      return false
-    case 'native':
-    default:
-      return false
-  }
-}
-
-/**
  * 发送 URL 到下载客户端
  *
  * @returns { success: boolean; queued?: boolean; pending?: boolean; unconfirmed?: boolean; message?: string }
@@ -102,39 +81,16 @@ export async function sendToDownloadClient(
     title?: string | undefined
     contentLength?: string | undefined
     priority?: string | undefined
-    /**
-     * 自动接管场景（sniffer 拦截浏览器下载 / 非媒体下载自动推送）
-     *
-     * 自动接管不会先取消浏览器下载再推送，而是「推送成功才拦截」，失败就让浏览器
-     * 原生下载继续。因此桌面端**未连接**时不能把消息塞进离线队列（队列意味着浏览器
-     * 下载已被取消、而桌面端又不在线，最终两头都没有文件），必须直接回退到
-     * chrome.downloads 原生下载。
-     */
-    autoHandoff?: boolean | undefined
-    /**
-     * 浏览器下载若被取消（拦截成功）时的回调
-     *
-     * 由调用方（downloads.onCreated 监听）提供，用于在推送成功后才取消原生下载条目。
-     */
-    onIntercepted?: (() => void) | undefined
   },
 ): Promise<{
   success: boolean
   queued?: boolean
   pending?: boolean
   unconfirmed?: boolean
-  /**
-   * autoHandoff 场景下 velo 未连接、已改走浏览器原生下载
-   *
-   * 调用方据此把页面提示切换为「已改为浏览器原生下载」，
-   * 而不是错误地显示「已发送到 velo」。
-   */
-  nativeFallback?: boolean
   message?: string
 }> {
   const cfg = await getDownloadConfig()
   const pushClient = pushClientInstance
-  const pushConnected = !!pushClient?.isConnected()
   // 文件名统一校验：content script 可能传入播放器壳标题（「视频播放」/「正在播放」），
   // 桌面端据此命名会得到无意义文件名，这里一律回退到页面标题 / URL baseName。
   // m3u8 场景下必须固定名兜底（带 .m3u8 后缀，浏览器/aria2/ndm 直接落盘也是正确扩展名；
@@ -142,7 +98,7 @@ export async function sendToDownloadClient(
   const finalName = resolveDownloadFileName({ fileName, pageTitle: extra?.title, url })
     ?? (isHlsMedia(url, extra?.contentType) ? 'velo_video.m3u8' : undefined)
 
-  if (pushClient && (!extra?.autoHandoff || pushConnected)) {
+  if (pushClient) {
     try {
       const headers = buildVeloHeaders(extra, cfg.headerLevel)
       const isM3u8 = isHlsMedia(url, extra?.contentType)
@@ -167,7 +123,6 @@ export async function sendToDownloadClient(
       }
       const result = await pushClient.push(msg)
       if (result.queued) {
-        // autoHandoff 已在上面用 pushConnected 排除，走到这里必然是用户主动点击下载
         logger.info('[download] velo 未连接，已入队:', url.slice(0, 80))
         return { success: true, queued: true, message: i18n('download_queued') }
       }
@@ -176,7 +131,6 @@ export async function sendToDownloadClient(
         return { success: true, pending: true, message: i18n('push_pending_confirm') }
       }
       logger.info('[download] pushed via PushClient:', url.slice(0, 80))
-      extra?.onIntercepted?.()
       return { success: true }
     } catch (e) {
       // 「已发出但未确认」不能回退重发：桌面端可能已建任务，回退会造成重复下载
@@ -193,36 +147,14 @@ export async function sendToDownloadClient(
     }
   }
 
-  if (pushClient && extra?.autoHandoff && !pushConnected) {
-    logger.info('[download] velo 未连接，自动接管改走浏览器原生下载:', url.slice(0, 80))
-  }
-
-  if (extra?.autoHandoff && !isExternalClientConfigured(cfg)) {
-    const native = await sendToNative(url, finalName)
-    return {
-      success: native.success,
-      ...(native.success ? { nativeFallback: true } : {}),
-      ...(native.message ? { message: native.message } : {}),
-    }
-  }
-
   try {
     switch (cfg.client) {
       case 'aria2':
         return await sendToAria2(url, finalName, cfg, extra)
       case 'ndm':
         return await sendToNdm(url, finalName, cfg, extra)
-      case 'velo': {
-        if (!extra?.autoHandoff || pushConnected) {
-          return await sendToVelo(url, finalName, cfg, extra)
-        }
-        const native = await sendToNative(url, finalName)
-        return {
-          success: native.success,
-          ...(native.success ? { nativeFallback: true } : {}),
-          ...(native.message ? { message: native.message } : {}),
-        }
-      }
+      case 'velo':
+        return await sendToVelo(url, finalName, cfg, extra)
       case 'native':
       default:
         return await sendToNative(url, finalName)
@@ -230,15 +162,6 @@ export async function sendToDownloadClient(
   } catch (e) {
     const msg = (e as Error).message
     logger.warn('[download] send failed:', msg)
-    // 自动接管兜底：外部客户端不可用时至少让浏览器把文件下下来
-    if (extra?.autoHandoff) {
-      const native = await sendToNative(url, finalName)
-      return {
-        success: native.success,
-        ...(native.success ? { nativeFallback: true } : {}),
-        message: native.message ?? msg,
-      }
-    }
     return { success: false, message: msg }
   }
 }
@@ -1014,45 +937,6 @@ export function updateCachedDownloadConfig(cfg: DownloadClientConfig): void {
   _cachedConfig = cfg
 }
 
-/** 推送 HLS m3u8 到 velo 桌面端 */
-export async function pushHls(
-  descriptor: MediaDescriptor,
-  m3u8Text: string,
-  options?: { mergeFormat?: string },
-  extra?: { pageUrl?: string; cookies?: string; requestHeaders?: Record<string, string>; title?: string },
-): Promise<PushResult> {
-  if (!pushClientInstance) {
-    throw new Error('Push client not initialized')
-  }
-  // buildFileName 只取 URL 末段（index.m3u8 / playlist.m3u8 这类技术名），
-  // 必须再过一次统一校验：坏名回退页面标题 → URL 路径，避免桌面端出现 index_cleaned.mp4
-  const fileName = resolveDownloadFileName({
-    fileName: buildFileName(descriptor),
-    pageTitle: extra?.title,
-    url: descriptor.url,
-  }) ?? 'velo_video'
-  const level = _cachedConfig.headerLevel
-  const msg = {
-    action: 'push_m3u8' as const,
-    m3u8_text: m3u8Text,
-    url: undefined as string | undefined,
-    base_url: descriptor.url,
-    content_type: descriptor.contentType || 'application/vnd.apple.mpegurl',
-    content_disposition: descriptor.contentDisposition || undefined,
-    method: normalizeDownloadMethod(descriptor.method),
-    headers: buildVeloHeaders(extra, level),
-    options: {
-      filename: fileName,
-      output_dir: undefined as string | undefined,
-      merge_format: options?.mergeFormat ?? _cachedConfig.mergeFormat ?? 'ts',
-      extra_headers: undefined as Record<string, string> | undefined,
-    },
-    page_url: extra?.pageUrl,
-    page_title: extra?.title,
-  }
-  return await pushClientInstance.push(msg)
-}
-
 /** 推送普通媒体到 velo 桌面端 */
 export async function pushNormal(
   descriptor: MediaDescriptor,
@@ -1062,7 +946,7 @@ export async function pushNormal(
     throw new Error('Push client not initialized')
   }
   const isM3u8 = descriptor.contentType?.includes('mpegurl') || descriptor.ext === '.m3u8'
-  // 同 pushHls：URL 末段（index.m3u8 / 哈希名）不是可用文件名，统一回退页面标题；
+  // URL 末段（index.m3u8 / 哈希名）不是可用文件名，统一回退页面标题；
   // m3u8 留空会让桌面端回退 filename_from_url（index.m3u8），必须固定名兜底
   const fileName = resolveDownloadFileName({
     fileName: buildFileName(descriptor),

@@ -19,7 +19,6 @@ function DownloadPage() {
   const [deliveryMode, setDeliveryMode] = useState('m3u8-file')
   const [headerLevel, setHeaderLevel] = useState<HeaderLevel>('full')
   const [mergeFormat, setMergeFormat] = useState<'ts' | 'mp4' | 'mkv' | 'keep'>('ts')
-  const [autoPush, setAutoPush] = useState(false)
   const [saved, setSaved] = useState(false)
   const [testUrl, setTestUrl] = useState('')
   const [testResult, setTestResult] = useState<string | null>(null)
@@ -37,7 +36,6 @@ function DownloadPage() {
       ndmUrl?: string
       headerLevel?: string
       mergeFormat?: string
-      autoPush?: boolean
     }>('getDownloadConfig')
     if (dl) {
       setDlClient((dl.client as DlClient) ?? 'velo')
@@ -46,7 +44,6 @@ function DownloadPage() {
       setNdmUrl(dl.ndmUrl ?? 'ws://127.0.0.1:10007/download')
       setHeaderLevel((dl.headerLevel as HeaderLevel) ?? 'full')
       setMergeFormat((dl.mergeFormat as 'ts' | 'mp4' | 'mkv' | 'keep') ?? 'ts')
-      setAutoPush(dl.autoPush ?? false)
     }
 
     // 端口与 Token 的唯一来源是配对存储，不再从下载配置读取
@@ -68,7 +65,6 @@ function DownloadPage() {
       ndmUrl,
       headerLevel,
       mergeFormat,
-      autoPush,
     })
     const b = await request('setHlsFullConfig', { mode: deliveryMode })
     if (!a || !b) {
@@ -276,14 +272,6 @@ function DownloadPage() {
             <option value="mkv">MKV</option>
             <option value="keep">Keep Original</option>
           </select>
-        </label>
-        <label className="checkbox-label">
-          <input
-            type="checkbox"
-            checked={autoPush}
-            onChange={(e) => setAutoPush(e.target.checked)}
-          />
-          {i18n('options_auto_push_label')}
         </label>
       </section>
 

@@ -5,7 +5,7 @@ import { initMessageRouter, registerHandler } from '@/background/messaging/route
 import { PairingManager, type ProbeResult } from '@/background/pairing'
 import { createPushClient, PushUnconfirmedError } from '@/background/push-client'
 import { startSniffer, setM3u8ProcessHandler, getMediaItems, resolveHlsDelegation } from '@/background/media/sniffer'
-import { setPushClient, pushHls, pushNormal, initCachedDownloadConfig, updateCachedDownloadConfig, getCachedDownloadConfig } from '@/background/media/download-client'
+import { setPushClient, pushNormal, initCachedDownloadConfig, updateCachedDownloadConfig } from '@/background/media/download-client'
 import type { DownloadClientConfig } from '@/background/media/types'
 import { registerMediaHandlers } from '@/background/media/handler'
 import { buildConfig, DEFAULT_CONFIG, processPlaylist, resolveMediaVariant } from '@/engine/hls/hls-filter'
@@ -16,7 +16,7 @@ import { migrateAdFilterKeys } from '@engine/shared/storage'
 import { recordStats } from '@/engine/hls/stats'
 import { DEFAULT_PORT, STORAGE_KEYS } from '@/types'
 import { persistentStorage, settingsStore } from '@/lib/storage'
-import type { MediaDescriptor, Settings } from '@/types'
+import type { Settings } from '@/types'
 import { extractBaseName } from '@/lib/naming'
 import { initSeedSitesIfNeeded } from '@/engine/hls/hls-sites'
 import { getExtensionBuildInfo } from '@/lib/build-info'
@@ -362,7 +362,8 @@ async function tryAutoConnect(force = false): Promise<ProbeResult & { connected?
  *   2. 广播 hlsFilterReport 给 badge content script（显示角标统计）
  *   3. 广播 hlsFilterResult 给 badge content script（显示下载按钮 + AdSkipper）
  *   4. 持久化 cleaned context 到 storage（供下载按钮用）
- *   5. autoPush 时推送到桌面端下载客户端
+ *
+ * 嗅探阶段不推送下载：下载仅在用户点击面板/角标按钮后经消息通道触发。
  *
  * 旧实现仅做推送，不广播给 badge，导致角标不显示、AdSkipper 不工作、广告跳过无效。
  */
@@ -381,17 +382,12 @@ async function veloProcessM3u8(
       return
     }
 
-    // P0-4: 用真实页面 URL（而非 m3u8 URL）作为 pageUrl
-    // 跨域 CDN 场景下，m3u8 的 origin 是 CDN 源而非观看页源，
-    // 导致 buildVeloHeaders 提取的 Origin/Referer 错误，服务器校验失败 403
-    let pageUrl = m3u8Url
     let pageTitle = ''
     if (tabId > 0) {
       try {
         const tab = await chrome.tabs.get(tabId)
-        if (tab.url) pageUrl = tab.url
         pageTitle = tab.title?.trim() || ''
-      } catch { /* ignore，回退到 m3u8Url */ }
+      } catch { /* ignore */ }
     }
 
     const fetchHeaders: Record<string, string> = {}
@@ -463,10 +459,9 @@ async function veloProcessM3u8(
 
     // master 列表下钻：广告都在变体媒体列表里，主列表只有索引（几十字节），
     // 不递归就只能得到 0 广告，导致角标不显示、下载按钮消失、跳过失效。
-    // 下钻后的地址与原文同时供检测与下载上下文使用，避免把主列表当地址。
+    // 下钻后的地址供检测与下载上下文使用，避免把主列表当地址。
     let resolved = raw
     let mediaUrl = m3u8Url
-    let mediaText = text
     if (raw.mode === 'master') {
       const variant = await resolveMediaVariant(text, m3u8Url, cfg, hlsAuthHeaders)
       if (!variant) {
@@ -474,7 +469,6 @@ async function veloProcessM3u8(
         return
       }
       mediaUrl = variant.url
-      mediaText = variant.text
       resolved = await processPlaylist(variant.text, variant.url, m3u8Url, cfg, hlsAuthHeaders)
     }
 
@@ -554,57 +548,9 @@ async function veloProcessM3u8(
         logger.warn('[velo][DIAG-3FAIL] hlsFilterResult send failed, tabId:', tabId, 'baseName:', baseName, 'err:', (e as Error).message)
       }
     }
-
-    // === 推送到桌面端下载客户端（autoPush 控制，对齐 NDM V.I WebSocket 推送） ===
-    // descriptor 必须指向实际媒体列表（master 已下钻），否则下载客户端拿到的主列表没有分片
-    const descriptor: MediaDescriptor = {
-      url: mediaUrl,
-      pageUrl,
-      method: 'GET',
-      ext: '.m3u8',
-      mime: 'application/vnd.apple.mpegurl',
-      contentLength: mediaText.length,
-      contentType: 'application/vnd.apple.mpegurl',
-      contentDisposition: '',
-      headers: sniffedHeaders ?? {},
-    }
-
-    const pushExtra: { pageUrl: string; title?: string; cookies?: string; requestHeaders?: Record<string, string> } = {
-      pageUrl,
-    }
-    // 页面标题随推送一起下发：桌面端命名不能用 URL 末段（index.m3u8 这类技术名）
-    if (pageTitle) pushExtra.title = pageTitle
-    if (fetchHeaders['Cookie']) pushExtra.cookies = fetchHeaders['Cookie']
-    if (sniffedHeaders) pushExtra.requestHeaders = sniffedHeaders
-
-    const dlCfg = getCachedDownloadConfig()
-
-    if (resolved.mode === 'no-ads' || resolved.mode === 'disabled' || resolved.mode === 'passthrough') {
-      if (dlCfg.autoPush) {
-        const pushed = await pushHls(descriptor, mediaText, { mergeFormat: dlCfg.mergeFormat }, pushExtra)
-        if (pushed.queued) logger.info('[velo] HLS queued (velo offline)')
-        else if (pushed.pending) logger.info('[velo] HLS awaiting user confirm in velo')
-      }
-      return
-    }
-
-    if ('cleaned' in resolved && typeof resolved.cleaned === 'string') {
-      if (dlCfg.autoPush) {
-        const pushed = await pushHls(descriptor, resolved.cleaned, { mergeFormat: dlCfg.mergeFormat }, pushExtra)
-        if (pushed.queued) {
-          logger.info('[velo] HLS queued (velo offline)')
-        } else if (pushed.pending) {
-          logger.info('[velo] HLS awaiting user confirm in velo')
-        } else {
-          logger.info('[velo] HLS push completed')
-        }
-      }
-    }
+    // 嗅探阶段只负责清洗与展示下载入口，绝不自动推送下载：
+    // 下载统一由用户点击面板/角标按钮后经消息通道触发。
   } catch (e) {
-    if (e instanceof PushUnconfirmedError) {
-      logger.warn('[velo] HLS push unconfirmed:', e.message)
-      return
-    }
     logger.error('[velo] HLS processing failed:', (e as Error).message)
   }
 }

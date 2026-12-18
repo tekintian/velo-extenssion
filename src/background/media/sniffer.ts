@@ -14,7 +14,7 @@
  */
 
 import { logger } from '@/lib/logger'
-import { extractBaseName, resolveDownloadFileName } from '@/lib/naming'
+import { extractBaseName } from '@/lib/naming'
 import type { MediaItem, DashPair, DashRole } from './types'
 import { buildConfig, DEFAULT_CONFIG, processPlaylist, resolveMediaVariant } from '@/engine/hls/hls-filter'
 import type { ProcessResult } from '@/engine/hls/types'
@@ -37,7 +37,6 @@ import { extFromContentType, mimeFromExt } from './mime-table'
 import { isNonMediaDownloadExt } from './download-whitelist'
 import { parseRequestBody } from './post-body-parser'
 import { getDeleteKeyDown } from './delete-key-state'
-import { sendToDownloadClient, getPushClient, getCachedDownloadConfig } from './download-client'
 
 /** NDM 的 B 正则：媒体扩展名（嗅探所有音视频，但 .ts 分片除外 — 太多无意义） */
 const MEDIA_EXT_RE = /^(?:FLV|SWF|MP3|MP4|M4V|F4F|F4V|M4A|M4S|MPG|MPEG|MPEG4|MPE|AVI|WMV|WMA|WAV|WAVE|ASF|RM|RAM|OGG|OGV|OGM|OGA|MOV|MID|MIDI|3GP|3GPP|QT|WEBM|TS|MKV|AAC|MP2T|MPEGTS|RMVB|VTT|SRT|M3U8|M3U)$/i
@@ -102,183 +101,6 @@ const PAGE_CONTENT_TYPE_RE = /^(?:text\/html|text\/x-html|application\/xhtml\+xm
 
 /** per-tab 媒体列表 */
 const tabMediaMap = new Map<number, MediaItem[]>()
-
-/**
- * 最近自动推送的非媒体下载 URL（移植自 NDM bg.js this.u）
- *
- * NDM V.V: 非媒体下载命中时设置 this.u = b["2"]（URL），然后推送 WebSocket
- * NDM V.X: downloads.onCreated 中若 URL 匹配 this.u 则 cancel + erase
- *
- * velo 用途：onHeadersReceived 检测到非媒体下载（白名单/attachment/force-download）
- * 时设置此变量，downloads.onCreated 中匹配则取消浏览器下载条目
- *
- * 使用 Set 存储最近推送的 URL 集合（含重定向链），避免重定向前后 URL 不匹配导致取消失败
- */
-const pushedUrlSet = new Set<string>()
-let lastPushedUrl = ''
-
-/**
- * 自动接管待决下载条目
- *
- * 时序事实：`onBeforeRequest` 里发起推送后，浏览器会立刻创建下载条目并触发
- * `downloads.onCreated`，而推送结果（成功 / 入队 / 原生回退）是异步才返回的。
- * 旧实现直接在 `onCreated` 里 cancel + erase，等于「推送还没结果就把浏览器文件删了」，
- * 推送失败时用户两头落空。
- *
- * 现在 `onCreated` 只登记下载 id 到本表，真正的去留由推送结果决定：
- *   - 推送成功 / 已入队 / 待确认 → 取消浏览器条目（由扩展负责）
- *   - 原生回退 / 明确失败          → 保留浏览器条目继续下载
- */
-interface PendingHandoff {
-  /** 浏览器下载条目 id */
-  readonly downloadId: number
-  /** 是否已收到推送结果（结果先到、onCreated 后到的竞态用此标记） */
-  resolved: boolean
-  /** 推送结果：true=扩展负责，false=保留浏览器下载 */
-  keepNative?: boolean
-}
-const pendingHandoffs = new Map<string, PendingHandoff>()
-
-/** 待决表按 URL 索引：一个推送可能对应重定向链上的多个 URL */
-function trackHandoffUrls(urls: readonly string[], downloadId: number): void {
-  for (const u of urls) {
-    if (!u) continue
-    pendingHandoffs.set(u, { downloadId, resolved: false })
-  }
-  // 浏览器始终未触发 onCreated（下载被策略阻止等）时，避免条目长期滞留
-  setTimeout(() => {
-    for (const u of urls) {
-      const entry = pendingHandoffs.get(u)
-      if (entry && entry.downloadId === downloadId) pendingHandoffs.delete(u)
-    }
-  }, 30_000)
-}
-
-/** 下载推送状态载荷（background → content script 的 downloadPushed 消息） */
-interface DownloadPushPayload {
-  readonly status: 'pending' | 'success' | 'queued' | 'pending_confirm' | 'unconfirmed' | 'failed' | 'native'
-  readonly fileName: string
-  readonly client: string
-  readonly message?: string | undefined
-}
-
-/**
- * 推送结果回传给页面（顶层 frame）显示 toast
- *
- * 页面本身不会有任何变化，若没有页面级提示，用户无法判断下载走了哪条路径。
- * 这里把推送状态广播给发起页面的 content script（player-panel.content.ts），
- * 由其渲染页面内 toast：
- *   - pending:          已接管，正在发送到下载客户端
- *   - success:          已被客户端接管，浏览器下载条目已取消
- *   - queued:           进入 velo 离线队列，浏览器不下载（仅用户主动点击时可能）
- *   - pending_confirm:  客户端已收到，等待确认，浏览器不下载
- *   - unconfirmed:      已发出但未收到回执，浏览器不下载（避免重复下载）
- *   - native:           未能接管，改为浏览器原生下载
- *   - failed:           推送失败，已回退浏览器原生下载
- *
- * 只发送到 frameId 0：player-panel 在所有 frame 注入，广播给所有 frame 会导致
- * 每个 iframe 都弹一个 toast。
- *
- * 目标标签页可能在发送前已被关闭（`target="_blank"` 链接触发下载时，
- * Chrome 会打开临时标签页、开始下载后立即关闭它）。因此先确认标签页存在，
- * 不存在则回退到当前窗口的活动标签页（通常就是用户发起下载的那个页面）。
- *
- * @param tabId 目标标签页（发起下载的页面 / 弹窗的 opener 页面）
- * @param payload 推送状态
- */
-async function sendDownloadPushedMessage(
-  tabId: number,
-  payload: DownloadPushPayload,
-): Promise<void> {
-  const message = { type: 'downloadPushed', payload }
-  if (tabId >= 0) {
-    try {
-      await chrome.tabs.get(tabId)
-      chrome.tabs.sendMessage(tabId, message, { frameId: 0 }).catch(() => {
-        // content script 未注入（页面尚未加载完 / 浏览器内部页）— 静默忽略
-      })
-      return
-    } catch {
-      // 标签页已关闭 — 走回退分支
-    }
-  }
-  try {
-    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
-    if (activeTab?.id != null) {
-      chrome.tabs.sendMessage(activeTab.id, message, { frameId: 0 }).catch(() => {})
-    }
-  } catch {
-    // 查询失败 — 忽略（页面提示为增强体验，不应影响下载推送主流程）
-  }
-}
-
-/**
- * 推送结果回传给页面（顶层 frame）显示 toast（fire-and-forget 包装）
- *
- * @param tabId 目标标签页（发起下载的页面 / 弹窗的 opener 页面）
- * @param payload 推送状态
- */
-function notifyDownloadPushed(
-  tabId: number,
-  payload: DownloadPushPayload,
-): void {
-  void sendDownloadPushedMessage(tabId, payload).catch(() => {})
-}
-
-/**
- * 判定某个浏览器下载条目的去留（推送结果驱动）
- *
- * @param keepNative true=保留浏览器下载（推送没成功接管），false=取消（扩展负责）
- * @param urls 与该下载相关的 URL（含重定向链），用于定位待决条目
- */
-function settleHandoff(keepNative: boolean, urls: readonly string[]): void {
-  for (const u of urls) {
-    if (!u) continue
-    const entry = pendingHandoffs.get(u)
-    if (!entry) {
-      // 结果先于 onCreated 到达：登记一个「已裁决」占位，onCreated 时立即生效
-      pendingHandoffs.set(u, { downloadId: -1, resolved: true, keepNative })
-      continue
-    }
-    entry.resolved = true
-    entry.keepNative = keepNative
-    if (entry.downloadId >= 0) applyHandoff(entry.downloadId, keepNative)
-  }
-}
-
-/** 按已登记的结果裁决某个下载条目；未裁决则等待 */
-function resolveHandoff(downloadId: number): void {
-  for (const [, entry] of pendingHandoffs) {
-    if (entry.downloadId === downloadId && entry.resolved) {
-      applyHandoff(downloadId, !!entry.keepNative)
-      return
-    }
-  }
-}
-
-/** 执行裁决：保留原生下载 / 取消并清理条目 */
-function applyHandoff(downloadId: number, keepNative: boolean): void {
-  const relatedUrls: string[] = []
-  for (const [url, entry] of pendingHandoffs) {
-    if (entry.downloadId === downloadId) {
-      relatedUrls.push(url)
-      pendingHandoffs.delete(url)
-    }
-  }
-  // 仅清理本条目相关 URL，避免误伤其它在途推送的去重/取消依据
-  for (const url of relatedUrls) {
-    pushedUrlSet.delete(url)
-    if (lastPushedUrl === url) lastPushedUrl = ''
-  }
-  if (keepNative) {
-    logger.info('[sniffer] handoff: keeping browser native download, id:', downloadId)
-    return
-  }
-  logger.info('[sniffer] handoff: canceling browser download (handled by extension), id:', downloadId)
-  chrome.downloads.cancel(downloadId, () => {
-    chrome.downloads.erase({ id: downloadId })
-  })
-}
 
 /** 最大保留数 */
 const MAX_PER_TAB = 100
@@ -697,207 +519,16 @@ export function startSniffer(): void {
           return undefined
         }
 
-        // === 非媒体下载自动推送（移植自 NDM bg.js V.V else 分支 + V.I WebSocket 推送） ===
-        // NDM 行为：非媒体下载（白名单 ext / attachment / force-download CT）命中时：
-        //   1. 设置 this.u = URL（供 V.X downloads.onCreated 匹配取消）
-        //   2. 调用 this.I(v) 通过 WebSocket 推送到 NDM 客户端
-        //   3. 不调用 this.A()（不显示角标/面板）
-        //
-        // velo 行为（与 NDM 一致）：
-        //   - 非媒体下载不调用 addMediaItem（不显示角标，无实际意义）
-        //   - 自动推送到下载客户端（PushClient 优先 → 配置的 aria2/ndm/velo）
-        //   - 设置 lastPushedUrl 供 downloads.onCreated 匹配取消浏览器下载
-        //   - 无可用客户端时让浏览器原生下载正常进行
-        if (isWhitelistExt || isAttachment || isForceDownloadCT) {
-          // 去重：同一 URL 已推送过，跳过（防止 onBeforeRequest 重定向后二次触发）
-          if (pushedUrlSet.has(pending.url)) {
-            logger.debug('[sniffer] non-media download already pushed, skipping:', ext, pending.url.slice(0, 80))
-            pendingRequests.delete(details.requestId)
-            return undefined
-          }
-          const pushClient = getPushClient()
-          const hasPushClient = !!pushClient
-          const pushConnected = !!pushClient?.isConnected()
-          const cfg = getCachedDownloadConfig()
-          // 自动接管的前提是「推送能即时送达」：桌面端未连接时推送只会进离线队列，
-          // 而浏览器下载已被取消 → 用户既拿不到文件也看不到下载，必须直接放行原生下载。
-          // 外部客户端（aria2/ndm）失败是明确失败（不会静默入队），可安全尝试。
-          const hasExternalClient = cfg.client === 'aria2' || cfg.client === 'ndm'
-          const hasViableClient = pushConnected || hasExternalClient
-
-          if (hasViableClient) {
-            lastPushedUrl = pending.url
-            pushedUrlSet.add(pending.url)
-            pushedUrlSet.add(details.url)
-            logger.info('[sniffer] non-media download, auto-pushing to client:', ext, pending.url.slice(0, 80), 'client:', pushConnected ? 'pushClient' : cfg.client)
-            // === 获取 pageUrl + cookies（与 NDM bg.js V.J 对齐） ===
-            // NDM 流程：V.V → chrome.cookies.getAll({url}, V.J) → V.J 设置 item.cookies → V.I 推送
-            // 缺少 Cookie/Referer/Origin 时，服务端不认识会话，返回 HTML 登录/引导页而非真实文件
-            const pushUrl = pending.url
-            const pushFileName = fileNameFromCD || urlFileName
-            const pushContentType = contentType.split(';')[0]!.trim()
-            const pushMethod = pending.method
-            const pushRequestBody = pending.requestBody
-            const pushRequestHeaders = pending.requestHeaders
-            const pushTabId = pending.tabId
-
-            // === 页面级反馈所需上下文（提升到 IIFE 外层，供 .catch 分支复用） ===
-            // toastTabId: 最终接收页面提示的标签页（弹窗场景会切换为 opener）
-            let toastTabId = pushTabId
-            let toastFileName = pushFileName || pushUrl
-            const clientLabel = hasPushClient ? 'velo' : cfg.client
-
-            void (async () => {
-              let pageUrl: string | undefined
-              let cookies: string | undefined
-              let title: string | undefined
-              try {
-                const tab = await chrome.tabs.get(pushTabId)
-                pageUrl = tab.url
-                title = tab.title
-              } catch { /* tab may have been closed */ }
-
-              // === NDM bg.js: openerTabId 处理（弹窗窗口的 pageUrl/title） ===
-              // NDM: chrome.tabs.query({active:true, currentWindow:true}) →
-              //   如果活动标签页 URL == 推送 URL 且有 openerTabId →
-              //   从 opener 标签页获取 pageUrl 和 title
-              // 场景：点击下载链接后打开新窗口（popup），新窗口的 URL 是下载 URL，
-              // 但认证信息应从原始页面（opener）获取
-              // NDM 额外逻辑：B.test(b.g) → chrome.tabs.remove(t[0].id) + v["6"]="media"
-              // 即如果 URL 扩展名匹配媒体正则，删除弹窗标签页并设置 priority 为 "media"
-              let pushPriority: string = 'normal'
-              try {
-                const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true })
-                if (activeTab && (pushUrl === activeTab.pendingUrl || pushUrl === activeTab.url) && activeTab.openerTabId) {
-                  const openerTab = await chrome.tabs.get(activeTab.openerTabId)
-                  if (!pageUrl) {
-                    pageUrl = openerTab.url
-                    title = openerTab.title
-                  }
-                  // 弹窗标签页会被关闭，页面提示发到 opener（用户实际所在的页面）
-                  if (openerTab.id != null) toastTabId = openerTab.id
-                  // NDM: B.test(b.g) && (chrome.tabs.remove(t[0].id), v["6"] = "media")
-                  if (ext && MEDIA_EXT_RE.test(ext) && activeTab.id != null) {
-                    chrome.tabs.remove(activeTab.id).catch(() => {})
-                    pushPriority = 'media'
-                    logger.info('[sniffer] openerTabId + media ext: removing popup tab', activeTab.id, 'priority → media')
-                  }
-                }
-              } catch { /* opener tab may not exist */ }
-
-              // 提示文案必须与最终落盘文件名同源：index.m3u8 / 播放器壳标题这类坏名
-              // 会被 resolveDownloadFileName 回退到页面标题，提示里也要显示同一个名字
-              const resolvedToastName = resolveDownloadFileName({
-                fileName: pushFileName,
-                pageTitle: title,
-                url: pushUrl,
-              })
-              if (resolvedToastName) toastFileName = resolvedToastName
-
-              // 页面级反馈（第一阶段）：浏览器下载已被接管，立即告知用户正在发送，
-              // 避免用户点击后页面毫无变化、误以为下载没开始
-              notifyDownloadPushed(toastTabId, {
-                status: 'pending',
-                fileName: toastFileName,
-                client: clientLabel,
-              })
-
-              try {
-                const cookieList = await chrome.cookies.getAll({ url: pushUrl })
-                if (cookieList.length > 0) {
-                  cookies = cookieList.map((c) => `${c.name}=${c.value}`).join('; ')
-                }
-              } catch { /* cookies API may fail for some URLs */ }
-
-              // NDM bg.js S(): POST 请求从 requestHeaders 提取 Content-Type/Content-Disposition
-              // 覆盖到推送消息的 ["10"]/["11"] 字段（对应 velo 的 content_type/content_disposition）
-              // 对于 POST 请求，请求体的 CT（如 multipart/form-data）比响应头 CT 更重要
-              let effectiveContentType = pushContentType
-              let effectiveContentDisposition = contentDisposition
-              if (pushMethod === 'POST' && pushRequestHeaders) {
-                for (const [name, value] of Object.entries(pushRequestHeaders)) {
-                  const lower = name.toLowerCase()
-                  if (lower === 'content-type' && value) effectiveContentType = value.trim()
-                  if (lower === 'content-disposition' && value) effectiveContentDisposition = value.trim()
-                }
-              }
-
-              const result = await sendToDownloadClient(
-                pushUrl,
-                pushFileName,
-                {
-                  contentType: effectiveContentType,
-                  contentDisposition: effectiveContentDisposition,
-                  method: pushMethod,
-                  requestBody: pushRequestBody,
-                  requestHeaders: pushRequestHeaders,
-                  pageUrl,
-                  cookies,
-                  title,
-                  contentLength: size > 0 ? String(size) : undefined,
-                  priority: pushPriority,
-                  autoHandoff: true,
-                },
-              )
-              // 浏览器下载条目去留：push 接管成功才取消，原生回退/失败则保留
-              const handoffUrls = [pushUrl, details.url]
-              const keepNative = !!result.nativeFallback || (!result.success && !result.unconfirmed)
-              settleHandoff(keepNative, handoffUrls)
-              if (result.unconfirmed) {
-                // 已发出但未确认：桌面端可能已建任务，保留去重状态，避免同一 URL 再次推送造成重复下载
-                notifyDownloadPushed(toastTabId, {
-                  status: 'unconfirmed',
-                  fileName: toastFileName,
-                  client: clientLabel,
-                  message: result.message,
-                })
-              } else if (!result.success) {
-                pushedUrlSet.delete(pushUrl)
-                pushedUrlSet.delete(details.url)
-                logger.warn('[sniffer] auto-push failed, keeping browser download:', result.message, 'url:', pushUrl.slice(0, 80))
-                notifyDownloadPushed(toastTabId, {
-                  status: 'failed',
-                  fileName: toastFileName,
-                  client: clientLabel,
-                  message: result.message,
-                })
-              } else if (result.queued) {
-                notifyDownloadPushed(toastTabId, {
-                  status: 'queued',
-                  fileName: toastFileName,
-                  client: clientLabel,
-                  message: result.message,
-                })
-              } else if (result.pending) {
-                notifyDownloadPushed(toastTabId, {
-                  status: 'pending_confirm',
-                  fileName: toastFileName,
-                  client: clientLabel,
-                  message: result.message,
-                })
-              } else {
-                notifyDownloadPushed(toastTabId, {
-                  status: result.nativeFallback ? 'native' : 'success',
-                  fileName: toastFileName,
-                  client: clientLabel,
-                })
-              }
-            })().catch((e) => {
-              pushedUrlSet.delete(pushUrl)
-              pushedUrlSet.delete(details.url)
-              settleHandoff(true, [pushUrl, details.url])
-              logger.warn('[sniffer] auto-push error, keeping browser download:', (e as Error).message, 'url:', pushUrl.slice(0, 80))
-              notifyDownloadPushed(toastTabId, {
-                status: 'failed',
-                fileName: toastFileName,
-                client: clientLabel,
-                message: (e as Error).message,
-              })
-            })
-          } else {
-            logger.info('[sniffer] non-media download, no client available, letting browser handle:', ext, pending.url.slice(0, 80))
-          }
-
+        // === 非媒体下载：不拦截、不自动推送，交由浏览器原生下载 ===
+        // 下载只允许由用户主动点击触发（面板/页面中的下载按钮），嗅探阶段绝不自动推送，
+        // 否则用户仅浏览页面就会被下载客户端接管，且部分站点的下载无法取消。
+        // 非媒体下载（白名单 ext / attachment / force-download CT）也不进入媒体面板。
+        const isNonMediaDownload =
+          (isWhitelistExt || isAttachment || isForceDownloadCT) &&
+          !isMediaExt &&
+          !isVideoAudioCT
+        if (isNonMediaDownload) {
+          logger.debug('[sniffer] non-media download, letting browser handle:', ext, pending.url.slice(0, 80))
           pendingRequests.delete(details.requestId)
           return undefined
         }
@@ -1076,39 +707,9 @@ export function startSniffer(): void {
     }
   })
 
-  // downloads.onCreated — 拦截浏览器原生下载（移植自 NDM bg.js V.X）
-  // 两种匹配方式：
-  //   1. URL 匹配 tabMediaMap 中的媒体项（用户在面板中点击下载的媒体）
-  //   2. URL 匹配 lastPushedUrl（非媒体下载已自动推送到客户端，需取消浏览器下载）
-  //
-  // NDM V.X: `this.u != a.finalUrl && this.u != a.url ? this.u = "" : (this.u = "", cancel, erase)`
-  chrome.downloads.onCreated.addListener((item) => {
-    if (!item.url) return
-
-    // 匹配 pushedUrlSet：非媒体下载已自动推送 —— 只登记，不在此处取消
-    //
-    // 推送结果是异步返回的：这里如果直接 cancel + erase，浏览器文件会在推送结果
-    // 出来之前就被删掉，推送失败 / 原生回退时用户两头落空。
-    // 实际去留交给 resolveHandoff()（由推送结果驱动）。
-    if (pushedUrlSet.has(item.url) || pushedUrlSet.has(item.finalUrl || '') || (lastPushedUrl && (lastPushedUrl === item.url || lastPushedUrl === item.finalUrl))) {
-      logger.info('[sniffer] downloads.onCreated: matching pushed URL, awaiting push result:', item.url.slice(0, 80))
-      const urls = [item.url, item.finalUrl || '', lastPushedUrl]
-      trackHandoffUrls(urls, item.id)
-      // 结果可能已先到（推送极快）→ 立刻按结果裁决
-      resolveHandoff(item.id)
-      return
-    }
-
-    // 匹配 tabMediaMap：媒体项已推送到客户端，取消浏览器下载
-    for (const [, items] of tabMediaMap) {
-      if (items.some((m) => m.url === item.url || m.url === item.finalUrl)) {
-        chrome.downloads.cancel(item.id, () => {
-          chrome.downloads.erase({ id: item.id })
-        })
-        return
-      }
-    }
-  })
+  // downloads.onCreated 不再拦截浏览器原生下载：
+  // 下载只由用户在面板/页面中主动点击后经消息通道推送到下载客户端，
+  // 嗅探阶段不自动推送，也不取消用户自己发起的浏览器下载。
 
   // action.onClicked — 工具栏开关嗅探 (移植自 NDM bg.js V.M + task #8)
   // NDM 行为：点击图标 → 切换 badge 显隐 → 广播给当前 tab 所有 content script
@@ -1521,16 +1122,17 @@ function getProtocol(url: string): string {
 }
 
 /**
- * 处理 FTP / file:// 请求（在 onBeforeRequest 阶段直接推送，不走 onHeadersReceived）
+ * 处理 FTP / file:// 请求（在 onBeforeRequest 阶段登记媒体项，不走 onHeadersReceived）
  *
  * NDM bg.js W.N（行 266-271）FTP 分支：
  *   - 从 URL 提取 fileName（K 函数 = aa 正则提取 path 末段）
  *   - 创建下载描述符 + 推送到 NDM
  *   - 返回 {redirectUrl:"javascript:"} 取消浏览器请求
  *
- * velo-extension 实现（task 要求"将 FTP URL 当作普通下载项推送"）：
+ * velo-extension 实现（task 要求"将 FTP URL 当作普通下载项登记"）：
  *   - 提取 fileName + ext
- *   - 若 ext 在媒体扩展名 OR 非媒体下载白名单 → addMediaItemExternal 推送到 tabMediaMap
+ *   - 媒体扩展名 → addMediaItemExternal 登记到 tabMediaMap，等用户点击后下载
+ *   - 非媒体下载白名单 → 直接跳过（不自动推送，交由浏览器处理）
  *   - 不返回 redirectUrl（Chrome 不会原生下载 FTP/file://，无需取消）
  *
  * @param details onBeforeRequest 事件详情
@@ -1557,114 +1159,10 @@ function handleFtpOrFileRequest(
 
     const contentType = mimeFromExt(ext)
     const tabId = details.tabId
-    const isNonMedia = isNonMediaDownloadExt(ext)
 
-    if (isNonMedia) {
-      if (pushedUrlSet.has(details.url)) {
-        logger.debug('[sniffer]', protocol, 'non-media download already pushed, skipping:', ext, details.url.slice(0, 80))
-        return
-      }
-      const pushClient = getPushClient()
-      const pushConnected = !!pushClient?.isConnected()
-      const hasPushClient = !!pushClient
-      const cfg = getCachedDownloadConfig()
-      // 同 onBeforeRequest 分支：velo 未连接时自动推送只会进离线队列，
-      // 而这里已经标记「自动接管」，会让下载管理器以为浏览器下载已被取代 → 必须放行原生下载。
-      const hasExternalClient = cfg.client === 'aria2' || cfg.client === 'ndm'
-      const hasViableClient = pushConnected || hasExternalClient
-
-      if (hasViableClient) {
-        lastPushedUrl = details.url
-        pushedUrlSet.add(details.url)
-        logger.info('[sniffer]', protocol, 'non-media download, auto-pushing to client:', ext, details.url.slice(0, 80))
-        // NDM V.T FTP: 从 content script port 获取 pageUrl + title
-        void (async () => {
-          let pageUrl: string | undefined
-          let cookies: string | undefined
-          let title: string | undefined
-          try {
-            const tab = await chrome.tabs.get(tabId)
-            pageUrl = tab.url
-            title = tab.title
-          } catch { /* tab may have been closed */ }
-          try {
-            const cookieList = await chrome.cookies.getAll({ url: details.url })
-            if (cookieList.length > 0) {
-              cookies = cookieList.map((c) => `${c.name}=${c.value}`).join('; ')
-            }
-          } catch { /* cookies API may fail */ }
-          const clientLabel = hasPushClient ? 'velo' : cfg.client
-          // 与 sendToDownloadClient 同源校验：提示文案也要显示最终落盘文件名
-          const toastFileName = resolveDownloadFileName({
-            fileName,
-            pageTitle: title,
-            url: details.url,
-          }) ?? fileName ?? details.url
-          notifyDownloadPushed(tabId, {
-            status: 'pending',
-            fileName: toastFileName,
-            client: clientLabel,
-          })
-          const result = await sendToDownloadClient(
-            details.url,
-            fileName,
-            { contentType: contentType || undefined, pageUrl, cookies, title, autoHandoff: true },
-          )
-          // 浏览器下载条目去留：push 接管成功才取消，原生回退/失败则保留
-          const keepNative = !!result.nativeFallback || (!result.success && !result.unconfirmed)
-          settleHandoff(keepNative, [details.url])
-          if (result.unconfirmed) {
-            // 已发出但未确认：桌面端可能已建任务，保留去重状态，避免同一 URL 再次推送造成重复下载
-            notifyDownloadPushed(tabId, {
-              status: 'unconfirmed',
-              fileName: toastFileName,
-              client: clientLabel,
-              message: result.message,
-            })
-          } else if (!result.success) {
-            pushedUrlSet.delete(details.url)
-            logger.warn('[sniffer]', protocol, 'auto-push failed, keeping browser download:', result.message)
-            notifyDownloadPushed(tabId, {
-              status: 'failed',
-              fileName: toastFileName,
-              client: clientLabel,
-              message: result.message,
-            })
-          } else if (result.queued) {
-            notifyDownloadPushed(tabId, {
-              status: 'queued',
-              fileName: toastFileName,
-              client: clientLabel,
-              message: result.message,
-            })
-          } else if (result.pending) {
-            notifyDownloadPushed(tabId, {
-              status: 'pending_confirm',
-              fileName: toastFileName,
-              client: clientLabel,
-              message: result.message,
-            })
-          } else {
-            notifyDownloadPushed(tabId, {
-              status: result.nativeFallback ? 'native' : 'success',
-              fileName: toastFileName,
-              client: clientLabel,
-            })
-          }
-        })().catch((e: unknown) => {
-          pushedUrlSet.delete(details.url)
-          settleHandoff(true, [details.url])
-          logger.warn('[sniffer]', protocol, 'auto-push error, keeping browser download:', (e as Error).message)
-          notifyDownloadPushed(tabId, {
-            status: 'failed',
-            fileName: fileName || details.url,
-            client: hasPushClient ? 'velo' : cfg.client,
-            message: (e as Error).message,
-          })
-        })
-      } else {
-        logger.info('[sniffer]', protocol, 'non-media download, no client, letting browser handle:', ext, details.url.slice(0, 80))
-      }
+    // 非媒体下载一律跳过：既不推送下载客户端，也不进入媒体面板
+    if (isNonMediaDownloadExt(ext)) {
+      logger.debug('[sniffer]', protocol, 'non-media download, skip:', ext, details.url.slice(0, 80))
       return
     }
 

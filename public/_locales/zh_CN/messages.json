@@ -390,6 +390,21 @@
   "options_description_label": {
     "message": "描述"
   },
+  "options_build_time_label": {
+    "message": "构建时间"
+  },
+  "options_build_ref_label": {
+    "message": "分支"
+  },
+  "options_build_profile_label": {
+    "message": "构建模式"
+  },
+  "options_build_profile_dev": {
+    "message": "开发"
+  },
+  "options_build_profile_build": {
+    "message": "发布"
+  },
   "options_extension_enabled": {
     "message": "扩展总开关"
   },
@@ -464,9 +479,6 @@
   },
   "options_merge_format_label": {
     "message": "合并格式"
-  },
-  "options_auto_push_label": {
-    "message": "自动推送（嗅探后自动下载）"
   },
   "options_save_config": {
     "message": "保存配置"
@@ -818,49 +830,8 @@
   "mse_detected_body": {
     "message": "该页面使用 MSE 流式播放，已记录分片指纹。可在面板中查看下载项。"
   },
-  "download_pushing": {
-    "message": "⏳ 已接管下载，正在发送到 $CLIENT$：$FILE$",
-    "placeholders": {
-      "CLIENT": {
-        "content": "$1"
-      },
-      "FILE": {
-        "content": "$2"
-      }
-    }
-  },
-  "download_pushed_success": {
-    "message": "✓ 已发送到 $CLIENT$ 下载：$FILE$",
-    "placeholders": {
-      "CLIENT": {
-        "content": "$1"
-      },
-      "FILE": {
-        "content": "$2"
-      }
-    }
-  },
-  "download_pushed_failed": {
-    "message": "✗ 推送到 $CLIENT$ 失败：$ERROR$，已改为浏览器原生下载",
-    "placeholders": {
-      "CLIENT": {
-        "content": "$1"
-      },
-      "ERROR": {
-        "content": "$2"
-      }
-    }
-  },
   "download_queued": {
     "message": "velo 未连接，任务已加入 velo 离线队列，连接恢复后自动发送（浏览器不会下载）"
-  },
-  "download_native_fallback": {
-    "message": "velo 未连接，已改为浏览器原生下载：$FILE$",
-    "placeholders": {
-      "FILE": {
-        "content": "$1"
-      }
-    }
   },
   "push_unconfirmed": {
     "message": "已发送但未收到 velo 确认（请先检查 velo 任务列表，避免重复下载）"

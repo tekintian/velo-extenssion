@@ -62,7 +62,7 @@
   - ⚡ 标准RPC/aria2 `http://127.0.0.1:16816/jsonrpc`
   - 📥 NDM桌面端 `ws://127.0.0.1:10007/download`
   - 🌐 浏览器原生
-- **推送配置**：合并格式、自动推送（从options-config移入）
+- **推送配置**：合并格式（从options-config移入）
 - **投递模式**：m3u8文件 / data-url / 逐分片 / 透传（从options-advanced移入）
 - **测试下载**：测试URL输入
 
@@ -203,7 +203,6 @@ interface DownloadClientConfig {
   ndmUrl: string      // NDM 兼容 WebSocket 完整 URL
   headerLevel: 'full' | 'partial' | 'none'
   mergeFormat: 'ts' | 'mp4' | 'mkv' | 'keep'
-  autoPush: boolean
 }
 // velo 推送端口与 Token 不在此结构内，唯一来源是配对存储 `_veloPairing`
 ```
@@ -275,7 +274,7 @@ interface HlsFilterUiConfig {
 ### 第一次复盘（需求遗漏检查）
 - [ ] 是否遗漏了任何HLS相关配置项？
 - [ ] 下载客户端的完整URL配置是否覆盖所有场景？
-- [ ] 推送配置是否完整（合并格式、自动推送、端口与配对 Token）？
+- [ ] 推送配置是否完整（合并格式、端口与配对 Token）？
 - [ ] 页面导航是否直观？
 
 ### 第二次复盘（架构兼容性检查）

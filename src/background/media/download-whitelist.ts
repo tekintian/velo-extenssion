@@ -3,8 +3,11 @@
  *
  * NDM bg.js `ca` 是 62 个非媒体扩展名（含 TAR/IMG 重复）的数组，
  * 当 URL 路径或 Content-Disposition 提取出的扩展名命中此列表时，
- * 视为"用户明确想要下载"，立即推送到下载客户端 + 返回 `{redirectUrl:"javascript:"}`
+ * NDM 视为"用户明确想要下载"，立即推送到下载客户端 + 返回 `{redirectUrl:"javascript:"}`
  * 取消浏览器的原生下载（不再走媒体嗅探的"加到 popup 列表等用户点击"路径）。
+ *
+ * velo-extension 不再自动推送下载（下载只由用户主动点击触发），
+ * 此列表仅用于把非媒体下载排除在媒体面板之外，浏览器原生下载照常进行。
  *
  * 对应 NDM bg.js 行 219：
  * ```js
@@ -38,7 +41,7 @@ export const NON_MEDIA_DOWNLOAD_EXTS: ReadonlySet<string> = new Set([
  * 判断扩展名是否在非媒体下载白名单中（大小写不敏感）
  *
  * @param ext 扩展名（带或不带前导点）
- * @returns true 表示在白名单中（应立即推送 + 取消浏览器下载）
+ * @returns true 表示在白名单中（属于非媒体下载，不进入媒体面板）
  */
 export function isNonMediaDownloadExt(ext: string): boolean {
   if (!ext) return false

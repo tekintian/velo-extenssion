@@ -5,10 +5,12 @@
  * NDM bg.js 的 `B` 变量是一个布尔值，由 content script 通过 `chrome.runtime.onMessage`
  * 监听消息（case 4: B=b[1]）更新。当用户按下 Delete 键时 B=true，松开时 B=false。
  *
- * 在 onHeadersReceived 检测到非媒体下载扩展名（`ca` 白名单）时，会检查 `b.isKeyDown`
- * （即 B 的快照，在 onBeforeSendHeaders 阶段捕获）：
- *   - Delete 键按下：跳过拦截，让浏览器原生下载（用户绕过扩展的一次性意图）
- *   - Delete 键未按下：拦截 + 推送到 NDM + 返回 `{redirectUrl:"javascript:"}`
+ * 在 onHeadersReceived 阶段会读取 `b.isKeyDown`（在 onBeforeSendHeaders 阶段捕获的快照）：
+ *   - Delete 键按下：跳过嗅探登记，让浏览器原生下载（用户绕过扩展的一次性意图）
+ *   - Delete 键未按下：正常登记为媒体项，由用户在面板/页面点击后才发起下载
+ *
+ * 注：velo 不做任何嗅探阶段的自动推送，也不拦截浏览器原生下载，
+ * 因此这里只影响「是否登记为媒体项」，不影响用户已发起的浏览器下载。
  *
  * NDM bg.js 行 264:
  * ```js

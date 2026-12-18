@@ -68,8 +68,6 @@ export interface DownloadClientConfig {
   readonly headerLevel: HeaderForwardLevel
   /** 合并格式 */
   readonly mergeFormat: 'ts' | 'mp4' | 'mkv' | 'keep'
-  /** 自动推送 */
-  readonly autoPush: boolean
 }
 
 /** 默认下载客户端配置 */
@@ -80,5 +78,4 @@ export const DEFAULT_DOWNLOAD_CONFIG: DownloadClientConfig = {
   ndmUrl: 'ws://127.0.0.1:10007/download',
   headerLevel: 'full',
   mergeFormat: 'ts',
-  autoPush: false,
 }

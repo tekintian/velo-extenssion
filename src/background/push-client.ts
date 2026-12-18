@@ -384,7 +384,7 @@ export function createPushClient(port: number, token: string) {
 
     // ⚠️ 顺序关键：先展开 message，再写 token / version / action / options，
     // 避免调用方在 message 里遗留的 token:'' 覆盖 closure 中的真实 token。
-    // 历史 bug：pushHls/pushUrl/pushNormal 在 msg 里写 token:''，
+    // 历史 bug：部分推送入口在 msg 里写 token:''，
     // 旧实现 {...token, ...message} 把 token 覆盖为 ''，导致桌面端鉴权失败。
     const requestId = nextRequestId++
     const pushMsg = {
@@ -492,7 +492,7 @@ export function createPushClient(port: number, token: string) {
    * 当前是否与桌面端保持活跃连接（WS OPEN）
    *
    * 调用方据此判断「推送能否即时送达」：未连接时 push() 只会进离线队列，
-   * 自动接管场景需要改走浏览器原生下载，而不是让用户以为下载已开始。
+   * 用户点击下载后应明确告知「已入队、待连接后补发」，而不是让用户以为下载已开始。
    */
   function isConnected(): boolean {
     return connected && ws?.readyState === WebSocket.OPEN

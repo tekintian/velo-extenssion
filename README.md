@@ -13,7 +13,7 @@
 | HLS 嗅探 | webRequest + fetch/XHR hook + MSE hook | 三通道覆盖所有 m3u8 加载路径 |
 | DASH 嗅探 | webRequest + MPD 解析 + JSON playurl 解析 | 支持 MPD 文件和动态 JSON playurl |
 | 广告分片过滤 | 7 信号加权评分 + SHA-256 指纹 + 站点规则 | HLS / DASH 独立引擎 |
-| 自动推送 | WebSocket → Velo PushServer (port 16888) | 双协议支持（velo-ext / NDM） |
+| 手动推送 | WebSocket → Velo PushServer (port 16888) | 仅用户点击下载时推送，嗅探阶段不自动下载 |
 | 离线队列 | chrome.storage.local 持久化 | 断网时入队，重连后补发 |
 | 播放器角标 | content script 注入 | 显示广告过滤状态 + 快捷下载按钮 |
 | Context Menu | chrome.contextMenus | 右键链接 / 媒体直接推送 |
