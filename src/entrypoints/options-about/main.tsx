@@ -1,10 +1,12 @@
 import { mountReact } from '@/lib/mount'
 import { PageLayout } from '@/components/PageLayout'
 import { i18n } from '@/lib/i18n'
+import { getExtensionBuildInfo, formatBuildLabel } from '@/lib/build-info'
 import '@/assets/options.css'
 
 function AboutPage() {
   const manifest = chrome.runtime.getManifest()
+  const build = getExtensionBuildInfo()
 
   return (
     <PageLayout title={i18n('options_nav_about') ?? '关于'}>
@@ -16,11 +18,27 @@ function AboutPage() {
           </div>
           <div className="info-row">
             <span className="info-label">{i18n('options_version_label') ?? '版本'}</span>
-            <span className="info-value">v{manifest.version}</span>
+            <span className="info-value">{formatBuildLabel(build)}</span>
           </div>
           <div className="info-row">
             <span className="info-label">{i18n('options_description_label') ?? '描述'}</span>
             <span className="info-value">{manifest.description}</span>
+          </div>
+          <div className="info-row">
+            <span className="info-label">{i18n('options_build_time_label') ?? '构建时间'}</span>
+            <span className="info-value">{build.commitTime || '-'}</span>
+          </div>
+          <div className="info-row">
+            <span className="info-label">{i18n('options_build_ref_label') ?? '分支'}</span>
+            <span className="info-value">{build.gitRef || '-'}</span>
+          </div>
+          <div className="info-row">
+            <span className="info-label">{i18n('options_build_profile_label') ?? '构建模式'}</span>
+            <span className="info-value">
+              {build.profile === 'dev'
+                ? (i18n('options_build_profile_dev') ?? '开发')
+                : (i18n('options_build_profile_build') ?? '发布')}
+            </span>
           </div>
         </div>
       </section>

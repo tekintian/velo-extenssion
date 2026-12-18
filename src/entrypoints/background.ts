@@ -19,6 +19,7 @@ import { persistentStorage, settingsStore } from '@/lib/storage'
 import type { MediaDescriptor, Settings } from '@/types'
 import { extractBaseName } from '@/lib/naming'
 import { initSeedSitesIfNeeded } from '@/engine/hls/hls-sites'
+import { getExtensionBuildInfo } from '@/lib/build-info'
 
 export default defineBackground({
   type: 'module',
@@ -40,7 +41,9 @@ export default defineBackground({
       logger.error('initBackground failed:', (e as Error).message)
     })
 
-    logger.info('Background service worker started')
+    // 启动日志带构建信息：dev 热加载排查时据此确认当前跑的到底是哪个 commit
+    // （dev 模式为 `wxt dev` 启动快照，commit 后需重启 dev 才刷新）
+    logger.info('Background service worker started', getExtensionBuildInfo())
   },
 
   persistent: false,

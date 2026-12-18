@@ -1,4 +1,5 @@
 import { logger } from '@/lib/logger'
+import { buildInfoFields } from '@/lib/build-info'
 import { persistentStorage } from '@/lib/storage'
 import { STORAGE_KEYS, PROTOCOL_VERSION, SUB_PROTOCOL, DEFAULT_PORT } from '@/types'
 import type { PairingInfo } from '@/types'
@@ -12,8 +13,18 @@ export interface ProbeResult {
 /**
  * 扩展自身身份：握手时上报给桌面端，供「确认配对」时直接转正，
  * 免去用户在设置页手工填写扩展 ID / 设备名。
+ *
+ * 同时上报扩展构建信息（manifest 版本 + git 短 commit + dirty），
+ * 桌面端据此在「配对请求 / 已配对扩展」列表标注是哪一个扩展版本，
+ * 排查跨端问题时不必再猜用户装的是哪个 commit。
  */
-export function getExtensionIdentity(): { extension_id: string; device_name: string } {
+export function getExtensionIdentity(): {
+  extension_id: string
+  device_name: string
+  extension_version: string
+  git_short: string
+  git_dirty: boolean
+} {
   let extensionId = ''
   try {
     extensionId = chrome.runtime.id
@@ -26,7 +37,7 @@ export function getExtensionIdentity(): { extension_id: string; device_name: str
   } catch {
     // 忽略
   }
-  return { extension_id: extensionId, device_name: deviceName }
+  return { extension_id: extensionId, device_name: deviceName, ...buildInfoFields() }
 }
 
 export class PairingManager {

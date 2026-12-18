@@ -390,6 +390,21 @@
   "options_description_label": {
     "message": "描述"
   },
+  "options_build_time_label": {
+    "message": "构建时间"
+  },
+  "options_build_ref_label": {
+    "message": "分支"
+  },
+  "options_build_profile_label": {
+    "message": "构建模式"
+  },
+  "options_build_profile_dev": {
+    "message": "开发"
+  },
+  "options_build_profile_build": {
+    "message": "发布"
+  },
   "options_extension_enabled": {
     "message": "扩展总开关"
   },

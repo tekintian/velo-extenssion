@@ -390,6 +390,21 @@
   "options_description_label": {
     "message": "Description"
   },
+  "options_build_time_label": {
+    "message": "Build time"
+  },
+  "options_build_ref_label": {
+    "message": "Branch"
+  },
+  "options_build_profile_label": {
+    "message": "Build profile"
+  },
+  "options_build_profile_dev": {
+    "message": "Development"
+  },
+  "options_build_profile_build": {
+    "message": "Release"
+  },
   "options_extension_enabled": {
     "message": "Extension Master Switch"
   },
