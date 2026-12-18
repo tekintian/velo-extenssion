@@ -871,6 +871,9 @@
   "push_client_not_ready": {
     "message": "Push client is not ready (please complete pairing with velo on the download settings page)"
   },
+  "cleaned_not_ready": {
+    "message": "No ad-free m3u8 is available (no ad segments were detected in this video, or detection has not finished yet)"
+  },
   "options_test_input_title": {
     "message": "Test Parameters"
   },
