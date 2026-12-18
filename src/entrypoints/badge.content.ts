@@ -21,7 +21,7 @@ import { logger } from '@/lib/logger'
 import { i18n } from '@/lib/i18n'
 import { sendMessage, onMessageAddListener } from '@/lib/runtime'
 import { openSampleCard } from '@/lib/sample-confirm'
-import { extractBaseName, isBadName } from '@/lib/naming'
+import { extractBaseName, isBadName, stripMediaExt } from '@/lib/naming'
 
 const BADGE_ID = '__adclear_hls_badge__'
 const STYLE_ID = '__adclear_hls_badge_style__'
@@ -58,6 +58,30 @@ function resolveBadgeFileName(): string | undefined {
   // 否则按钮会显示「12345-1-1」这类无信息量名字
   const base = extractBaseName(location.href)
   return isBadName(base) ? undefined : base
+}
+
+/**
+ * 计算 cleaned m3u8 的实际落盘文件名（与 background 分发逻辑同源）
+ *
+ * 分发优先级是 PushClient（velo 已连接）> cfg.client：
+ *   - velo 接管时按 merge_format 合并成 mp4/mkv/ts
+ *   - aria2 / NDM / 浏览器原生落盘的就是 cleaned m3u8 本身
+ * 按钮提示必须显示同一个名字，否则用户看到的和实际保存的不一致。
+ */
+async function resolveCleanedOutputName(stem: string): Promise<string> {
+  try {
+    const [cfg, status] = await Promise.all([
+      sendMessage<{ client?: string; mergeFormat?: string }>({ type: 'getDownloadConfig' }),
+      sendMessage<{ paired?: boolean }>({ type: 'velo-get-status' }),
+    ])
+    // paired 才是分发判据：background 只要有 PushClient 就优先推送（离线时进队列），
+    // 与是否在线无关，最终都由 velo 按 merge_format 合并
+    if (cfg?.client === 'velo' || status?.paired) {
+      const ext = cfg?.mergeFormat === 'mp4' ? 'mp4' : cfg?.mergeFormat === 'mkv' ? 'mkv' : 'ts'
+      return `${stem}_cleaned.${ext}`
+    }
+  } catch { /* 配置读取失败按 m3u8 展示 */ }
+  return `${stem}_cleaned.m3u8`
 }
 
 export default defineContentScript({
@@ -137,8 +161,10 @@ export default defineContentScript({
         // 展示死按钮比不展示更伤用户信任
         if (msg.cleanedReady && msg.baseName) {
           const title = msg.pageTitle && !isBadName(msg.pageTitle) ? msg.pageTitle : undefined
-          const displayName = resolveBadgeFileName() ?? title ?? msg.baseName
-          showDownloadButton(displayName, (msg.report as { ads?: number } | undefined)?.ads ?? 0)
+          // baseName 由 extractBaseName 生成，技术路径下会退化成 'video'，
+          // 与 dispatchCleanedM3u8 的兜底保持一致，避免按钮文案出现「video_cleaned.m3u8」
+          const displayName = resolveBadgeFileName() ?? title ?? (isBadName(msg.baseName) ? 'velo_video' : msg.baseName)
+          showDownloadButton(displayName, (msg.report as { ads?: number } | undefined)?.ads ?? 0).catch(() => {})
         } else if (msg.baseName) {
           console.info('[AdClear AdSkip][DIAG-4] cleanedReady=false, 不展示下载按钮, baseName:', msg.baseName)
         }
@@ -364,8 +390,10 @@ export default defineContentScript({
       }
     }
 
-    function showDownloadButton(displayName: string, adCount: number): void {
+    async function showDownloadButton(displayName: string, adCount: number): Promise<void> {
       try {
+        // 提示名与实际落盘名同源：先按客户端配置算出最终文件名
+        const outName = await resolveCleanedOutputName(stripMediaExt(displayName))
         let btn = document.getElementById(DL_BTN_ID) as HTMLDivElement | null
         if (!btn) {
           btn = document.createElement('div')
@@ -389,7 +417,9 @@ export default defineContentScript({
             body.textContent = '⏬ ' + i18n('badge_downloading')
             try {
               const tabResp = (await sendMessage<{ tabId?: number }>({ type: 'getCurrentTabId' }))
-              const fileName = resolveBadgeFileName()
+              // 直接把按钮上展示的名称作为 payloadFileName 下发：
+              // background 的候选①优先取它，保证「看到的提示名」与「实际落盘名」逐字一致
+              const fileName = stripMediaExt(displayName)
               const r = await sendMessage<{ ok: boolean; filename?: string; error?: string; queued?: boolean; pending?: boolean; unconfirmed?: boolean }>({
                 type: 'downloadCleanedM3u8',
                 payload: { tabId: tabResp?.tabId ?? 0, fileName: fileName || undefined },
@@ -437,7 +467,7 @@ export default defineContentScript({
           ;(document.body ?? document.documentElement).appendChild(btn)
         }
         const body = btn.querySelector('.dl-body') as HTMLElement
-        body.textContent = i18n('badge_download_m3u8') + (adCount > 0 ? ` (${i18n('badge_ad_filtered', String(adCount))})` : '') + '\n📁 ' + displayName + '_cleaned.m3u8'
+        body.textContent = i18n('badge_download_m3u8') + (adCount > 0 ? ` (${i18n('badge_ad_filtered', String(adCount))})` : '') + '\n📁 ' + outName
         btn.style.background = '#059669'
         btn.style.opacity = '1'
       } catch {

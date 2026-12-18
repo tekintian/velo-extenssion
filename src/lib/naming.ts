@@ -86,6 +86,19 @@ function sanitizeFileName(s: string): string {
     .slice(0, 200)
 }
 
+/** 媒体扩展名（校验时需剥离，避免 .mp4/.m3u8 被 BAD_NAME_RE 误伤） */
+const MEDIA_EXT_RE = /\.(mp4|m3u8|ts|flv|mkv|webm|mov|avi|m4v|m4s)$/i
+
+/**
+ * 剥离媒体扩展名，返回纯名称
+ *
+ * 用于需要自行拼接后缀的场景（`${stem}_cleaned.m3u8` / `${stem}_cleaned.mp4`），
+ * 否则「我的电影.mp4」会变成「我的电影.mp4_cleaned.m3u8」。
+ */
+export function stripMediaExt(name: string): string {
+  return name.replace(MEDIA_EXT_RE, '')
+}
+
 /**
  * 解析下载/推送用的最终文件名
  *
@@ -95,7 +108,7 @@ function sanitizeFileName(s: string): string {
  * 「视频播放」「正在播放」「DPlayer播放器」这类无信息量名称，content script
  * 在跨域 iframe 内也拿不到顶层标题，只能把坏名字传上来。因此推送前必须在这里
  * 统一做一次 isBadName 校验：坏名字一律丢弃，回退到页面标题（顶层 tab title），
- * 再回退到 URL 提取的 baseName，避免桌面端出现「视频播放_noads.mp4」这类文件。
+ * 再回退到 URL 提取的 baseName，避免桌面端出现「视频播放_cleaned.mp4」这类文件。
  *
  * @example
  *   resolveDownloadFileName({ fileName: '视频播放', pageTitle: '之后3_电影_高清完整版在线观看-_影视窝' })
@@ -111,7 +124,7 @@ export function resolveDownloadFileName(opts: {
   const { fileName, pageTitle, url } = opts
   // 扩展名参与 BAD_NAME_RE 匹配（.*\.mp4 / .*\.m3u8），会误伤「我的电影.mp4」这类
   // 合法文件名，因此校验主体时先剥掉扩展名，通过后仍保留原文件名
-  const stem = fileName?.replace(/\.(mp4|m3u8|ts|flv|mkv|webm|mov|avi|m4v)$/i, '') ?? ''
+  const stem = fileName ? stripMediaExt(fileName) : ''
   if (stem && !isBadName(stem)) return sanitizeFileName(fileName!)
   if (pageTitle && !isBadName(pageTitle)) return sanitizeFileName(pageTitle)
   if (url) {

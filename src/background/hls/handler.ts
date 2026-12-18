@@ -20,7 +20,7 @@ import { registerHandler } from '@/background/messaging/router'
 import { logger } from '@/lib/logger'
 import { i18n } from '@/lib/i18n'
 import { PushUnconfirmedError } from '@/background/push-client'
-import { extractBaseName, isBadName } from '@/lib/naming'
+import { extractBaseName, isBadName, stripMediaExt } from '@/lib/naming'
 import { persistentStorage, settingsStore } from '@/lib/storage'
 import type { BackupPayload } from '@/engine/hls/io'
 import { DEFAULT_SETTINGS, type Settings } from '@/types'
@@ -783,7 +783,12 @@ export function registerHlsHandlers(): void {
           requestHeaders = m3u8Item.requestHeaders
         }
       } catch { /* ignore */ }
-      const downloadExtra = { pageUrl, cookies, requestHeaders }
+      // 页面标题与文件名同源：坏标题（播放器壳页面）不下发，避免桌面端展示「视频播放」；
+      // 逐个候选校验，避免 rootTabTitle 是坏名时把后面更优的 ctx.pageTitle 一起丢掉
+      const finalTitle = [rootTabTitle, ctx.pageTitle]
+        .map((t) => (t ?? '').trim())
+        .find((t) => t && !isBadName(t))
+      const downloadExtra = { pageUrl, cookies, requestHeaders, title: finalTitle }
 
       const sanitize = (n: string): string =>
         n.replace(/[\\/:*?"<>|\r\n\t]/g, '_').replace(/_{2,}/g, '_').trim().slice(0, 200)
@@ -802,10 +807,15 @@ export function registerHlsHandlers(): void {
       }
 
       // ② 主页面 title（优先 chrome.tabs.get，其次 ctx.pageTitle from sniffer 持久化）
-      const titleSource = rootTabTitle || ctx.pageTitle || ''
-      if (titleSource) {
-        let t = titleSource.trim()
-        t = t
+      // 逐个候选清洗校验：rootTabTitle 是播放器壳标题时继续尝试 ctx.pageTitle
+      const titleSources = [rootTabTitle, ctx.pageTitle]
+        .map((t) => (t ?? '').trim())
+        .filter(Boolean)
+      if (titleSources.length === 0) {
+        debug += `  ② titleSource empty (rootTabTitle=${JSON.stringify(rootTabTitle)}, ctx.pageTitle=${JSON.stringify(ctx.pageTitle)})\n`
+      }
+      for (const titleSource of titleSources) {
+        let t = titleSource
           .replace(/[-_]\s*哔哩哔哩_bilibili$/i, '')
           .replace(/[-_]\s*bilibili$/i, '')
           .replace(/[-_]\s*哔哩哔哩$/i, '')
@@ -819,11 +829,9 @@ export function registerHlsHandlers(): void {
         if (!isBadName(t)) {
           candidates.push(t)
           debug += `  ② titleSource OK: ${t}\n`
-        } else {
-          debug += `  ② titleSource BAD: ${t}\n`
+          break
         }
-      } else {
-        debug += `  ② titleSource empty (rootTabTitle=${JSON.stringify(rootTabTitle)}, ctx.pageTitle=${JSON.stringify(ctx.pageTitle)})\n`
+        debug += `  ② titleSource BAD: ${t}\n`
       }
 
       // ③ fetch 主页面 HTML 提取 og:title / <title>
@@ -893,14 +901,22 @@ export function registerHlsHandlers(): void {
       debug += `  ⑤ baseName fallback: ${friendlyName} (fromUrl=${friendlyFromUrl})\n`
       friendlyName = sanitize(friendlyName)
       if (friendlyFromUrl && friendlyName.length > 50) friendlyName = friendlyName.slice(-50)
+      // 下面会拼 `_cleaned.m3u8` / `_cleaned.<mergeExt>`，必须先剥离原扩展名，
+      // 否则「我的电影.mkv」会变成「我的电影.mkv_cleaned.m3u8」
+      friendlyName = stripMediaExt(friendlyName)
       // URL/baseName 兜底值同样可能是技术名（lzm3u8 / 哈希 / 空），再兜一层固定名，
-      // 避免生成「.m3u8」「_noads.mp4」这类无法区分的文件
+      // 避免生成「.m3u8」「_cleaned.mp4」这类无法区分的文件
       if (isBadName(friendlyName)) friendlyName = 'velo_video'
       debug += `  → FINAL friendlyName: ${friendlyName}\n`
       logger.info('[resolveName]', debug)
 
       const m3u8OutName = `${friendlyName}_cleaned.m3u8`
-      const outputName = `${friendlyName}_noads.mp4`
+      // 合并格式统一取用户配置（与 pushHls / dispatchCleanedM3u8 同源），
+      // 避免同一条 cleaned m3u8 从页面下载是 mp4、自动推送却是 ts。
+      // 后缀统一用 _cleaned：badge 按钮展示的就是「xxx_cleaned.m3u8」，
+      // 桌面端落盘名必须是同一个 stem，只按合并格式换扩展名
+      const mergeExt = cfg.mergeFormat === 'mp4' ? 'mp4' : cfg.mergeFormat === 'mkv' ? 'mkv' : 'ts'
+      const outputName = `${friendlyName}_cleaned.${mergeExt}`
 
       // === PushClient 优先：已连接的 WebSocket 客户端直接推送，无需 data URL 编码 ===
       // 对齐 sendToDownloadClient 的 pushClientInstance 优先逻辑
@@ -917,11 +933,11 @@ export function registerHlsHandlers(): void {
             options: {
               filename: outputName,
               output_dir: undefined as string | undefined,
-              merge_format: 'mp4',
+              merge_format: cfg.mergeFormat,
               extra_headers: undefined as Record<string, string> | undefined,
             },
             page_url: downloadExtra.pageUrl || undefined,
-            page_title: (rootTabTitle || ctx.pageTitle) || undefined,
+            page_title: finalTitle,
           }
           const pushed = await pushClient.push(pushMsg)
           if (pushed.queued) {
@@ -962,14 +978,15 @@ export function registerHlsHandlers(): void {
         if (!materialized.ok) {
           return { ok: false as const, error: materialized.error }
         }
-        const r = await sendToAria2(materialized.fileUrl, `${friendlyName}_noads.ts`, cfg, downloadExtra, /* skipVeloRedirect */ true)
-        return { ok: r.success, filename: r.success ? `${friendlyName}_noads.ts` : undefined, ...(r.message ? { error: r.message } : {}) }
+        const r = await sendToAria2(materialized.fileUrl, m3u8OutName, cfg, downloadExtra, /* skipVeloRedirect */ true)
+        return { ok: r.success, filename: r.success ? m3u8OutName : undefined, ...(r.message ? { error: r.message } : {}) }
       }
 
       // NDM 模式：发 data URL 给 NDM WebSocket
+      // 推送的是 cleaned m3u8 文本，文件名必须带 .m3u8 后缀（与内容一致）
       if (cfg.client === 'ndm') {
-        const r = await sendToNdm(m3u8DataUrl, outputName, cfg, downloadExtra)
-        return { ok: r.success as boolean, filename: outputName, ...(r.message ? { error: r.message } : {}) }
+        const r = await sendToNdm(m3u8DataUrl, m3u8OutName, cfg, downloadExtra)
+        return { ok: r.success as boolean, filename: m3u8OutName, ...(r.message ? { error: r.message } : {}) }
       }
 
       // velo 模式：直接推送 cleaned m3u8 文本（push_m3u8），无需 data URL 编码

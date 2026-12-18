@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { extractBaseName, isBadName, resolveDownloadFileName } from '@/lib/naming'
+import { extractBaseName, isBadName, resolveDownloadFileName, stripMediaExt } from '@/lib/naming'
 
 describe('naming', () => {
   describe('extractBaseName', () => {
@@ -192,6 +192,24 @@ describe('naming', () => {
           url: 'not-a-url',
         }),
       ).toBeUndefined()
+    })
+  })
+
+  describe('stripMediaExt', () => {
+    it('剥离常见媒体扩展名', () => {
+      expect(stripMediaExt('我的电影.mp4')).toBe('我的电影')
+      expect(stripMediaExt('index.m3u8')).toBe('index')
+      expect(stripMediaExt('segment.M4S')).toBe('segment')
+    })
+
+    it('无扩展名原样返回', () => {
+      expect(stripMediaExt('我的电影')).toBe('我的电影')
+      expect(stripMediaExt('报告.2024')).toBe('报告.2024')
+    })
+
+    it('拼接后缀不会出现双重扩展名', () => {
+      expect(`${stripMediaExt('我的电影.mp4')}_cleaned.m3u8`).toBe('我的电影_cleaned.m3u8')
+      expect(`${stripMediaExt('我的电影.mkv')}_cleaned.ts`).toBe('我的电影_cleaned.ts')
     })
   })
 })

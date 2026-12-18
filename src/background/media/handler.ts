@@ -16,7 +16,7 @@ import { PushUnconfirmedError } from '@/background/push-client'
 import { clearMediaItems, getMediaItems, startSniffer, stopSniffer, isSnifferRunning, addMediaItemExternal, pairDashItems } from './sniffer'
 import { getDownloadConfig, sendToDownloadClient, setDownloadConfig, sendToVeloDash, getPushClient, buildVeloHeaders } from './download-client'
 import { loadCleanedContext, type CleanedContext } from '@/background/hls/handler'
-import { resolveDownloadFileName } from '@/lib/naming'
+import { resolveDownloadFileName, isBadName, stripMediaExt } from '@/lib/naming'
 import type { DownloadClientConfig } from './types'
 import { DEFAULT_DOWNLOAD_CONFIG } from './types'
 import {
@@ -44,8 +44,9 @@ export function isMediaSnifferRunning(): boolean {
 /**
  * 下发「已过滤广告的 m3u8」给下载客户端
  *
- * sendToDownload（页面内点击下载链接）与 downloadCleanM3u8（popup 一键下载）
- * 共用同一套分发逻辑，避免两处实现漂移。
+ * sendToDownload（页面内点击下载链接）的 HLS 分支共用这一套分发逻辑；
+ * popup / badge / player-panel 的一键下载走 hls/handler.ts 的 downloadCleanedM3u8。
+ * 两处的文件名解析与合并格式必须同源（resolveDownloadFileName + cfg.mergeFormat）。
  */
 async function dispatchCleanedM3u8(
   ctx: CleanedContext,
@@ -60,17 +61,25 @@ async function dispatchCleanedM3u8(
   const cfg = await getDownloadConfig()
   const finalPageUrl = pageUrl || ctx.baseUrl || ''
   // 文件名统一校验：坏名字（播放器壳标题/哈希名）回退到页面标题 → URL baseName
-  const finalName = resolveDownloadFileName({
+  // ctx.baseName 由 extractBaseName 生成，路径全为技术段时会退化成 hostname / 'video'，
+  // 因此兜底值同样要过 isBadName，否则会产出「video_cleaned.mp4」这类无法区分的文件
+  const resolvedName = resolveDownloadFileName({
     fileName,
     pageTitle: ctx.pageTitle,
     url: ctx.baseUrl,
-  }) ?? ctx.baseName ?? 'cleaned'
+  })
+  // 本函数只下发 HLS（cleaned m3u8 / ts），文件名统一取纯名称：
+  // 下面会自行拼接 `_cleaned.m3u8`，若保留原扩展名会得到
+  // 「我的电影.mp4_cleaned.m3u8」这类错误文件名
+  const finalName = stripMediaExt(resolvedName ?? (isBadName(ctx.baseName) ? 'velo_video' : ctx.baseName))
+  // page_title 与 filename 必须同源：坏标题（播放器壳页面）不下发，避免桌面端展示/命名错乱
+  const finalTitle = ctx.pageTitle && !isBadName(ctx.pageTitle) ? ctx.pageTitle : undefined
   let cookies = ''
   try {
     const cookieList = await chrome.cookies.getAll({ url: cookieUrl || ctx.baseUrl })
     if (cookieList.length > 0) cookies = cookieList.map((c) => `${c.name}=${c.value}`).join('; ')
   } catch { /* ignore */ }
-  const downloadExtra = { pageUrl: finalPageUrl, cookies, requestHeaders }
+  const downloadExtra = { pageUrl: finalPageUrl, cookies, requestHeaders, title: finalTitle }
   const pushClient = getPushClient()
   const headers = buildVeloHeaders(downloadExtra)
   const pushMsg = {
@@ -84,11 +93,13 @@ async function dispatchCleanedM3u8(
     options: {
       filename: finalName,
       output_dir: undefined as string | undefined,
-      merge_format: 'ts',
+      // 与 sendToVeloM3u8 / pushHls 保持一致：合并格式取用户配置，
+      // 否则同一条 cleaned m3u8 从页面下载是 .ts、从 popup 下载是 .mp4
+      merge_format: cfg.mergeFormat,
       extra_headers: undefined as Record<string, string> | undefined,
     },
     page_url: finalPageUrl || undefined,
-    page_title: ctx.pageTitle || undefined,
+    page_title: finalTitle,
   }
   if (pushClient) {
     try {
@@ -126,7 +137,9 @@ async function dispatchCleanedM3u8(
     const { materializeDataUrl, sendToAria2 } = await import('./download-client')
     const materialized = await materializeDataUrl(dataUrl, m3u8OutName)
     if (!materialized.ok) return { success: false, message: materialized.error }
-    const r = await sendToAria2(materialized.fileUrl, `${finalName}_noads.ts`, cfg, downloadExtra, true)
+    // aria2 不支持 HLS 解析，实际下载产物就是 cleaned m3u8 文本，
+    // 输出名必须与内容一致（用 _cleaned.m3u8，而不是误导性的 _noads.ts）
+    const r = await sendToAria2(materialized.fileUrl, m3u8OutName, cfg, downloadExtra, true)
     return { success: r.success, message: r.message }
   }
   if (cfg.client === 'velo') {
@@ -147,7 +160,9 @@ async function dispatchCleanedM3u8(
     const b64 = btoa(bin)
     const dataUrl = `data:application/vnd.apple.mpegurl;base64,${b64}`
     const { sendToNdm } = await import('./download-client')
-    const r = await sendToNdm(dataUrl, finalName, cfg, downloadExtra)
+    // 推送的是 cleaned m3u8 文本（data URL），文件名必须带 .m3u8 后缀，
+    // 否则 NDM 落盘得到的是无扩展名的 m3u8 内容
+    const r = await sendToNdm(dataUrl, `${finalName}_cleaned.m3u8`, cfg, downloadExtra)
     return { success: r.success, message: r.message }
   }
   // native 模式：浏览器原生下载（仅在无 PushClient 且 cfg.client=native 时到达）
@@ -315,7 +330,16 @@ export function registerMediaHandlers(): void {
       }
     } catch { /* ignore */ }
 
-    const extra = { pageUrl: finalPageUrl, cookies, requestHeaders: dashRequestHeaders }
+    const extra = { pageUrl: finalPageUrl, cookies, requestHeaders: dashRequestHeaders, title: sender.tab?.title || undefined }
+
+    // DASH 下载名统一校验：fileName 可能来自 URL 末段（index.m3u8 / 哈希名），
+    // 页面标题是唯一可靠的兜底来源；留空会让桌面端按 URL 推断出 index.m3u8 这类技术名。
+    // 取纯名称：下面要拼 `.video.m4s` / `.audio.m4s`，保留原扩展名会重复
+    const dashName = stripMediaExt(resolveDownloadFileName({
+      fileName,
+      pageTitle: sender.tab?.title || undefined,
+      url: videoUrl,
+    }) ?? 'velo_video')
 
     const pushClient = getPushClient()
     if (pushClient) {
@@ -332,7 +356,7 @@ export function registerMediaHandlers(): void {
           base_url: finalPageUrl || undefined,
           headers,
           options: {
-            filename: fileName ?? undefined,
+            filename: dashName,
             output_dir: undefined as string | undefined,
             merge_format: 'mp4',
             extra_headers: undefined as Record<string, string> | undefined,
@@ -366,7 +390,7 @@ export function registerMediaHandlers(): void {
     }
 
     if (cfg.client === 'velo') {
-      const r = await sendToVeloDash(videoUrl, audioUrl, fileName, cfg, extra)
+      const r = await sendToVeloDash(videoUrl, audioUrl, dashName, cfg, extra)
       return {
         success: r.success,
         ...(r.queued ? { queued: true } : {}),
@@ -377,12 +401,13 @@ export function registerMediaHandlers(): void {
     }
 
     // aria2/ndm/native：分别推送 video + audio，提示用户需手动合并
-    const videoResult = await sendToDownloadClient(videoUrl, `${fileName ?? 'video'}.video.m4s`, {
+    // 文件名必须带校验后的 stem，否则会产出 video.video.m4s / index.video.m4s 这类技术名
+    const videoResult = await sendToDownloadClient(videoUrl, `${dashName}.video.m4s`, {
       ...extra,
       contentType: 'video/mp4',
       method: 'GET',
     })
-    const audioResult = await sendToDownloadClient(audioUrl, `${fileName ?? 'audio'}.audio.m4s`, {
+    const audioResult = await sendToDownloadClient(audioUrl, `${dashName}.audio.m4s`, {
       ...extra,
       contentType: 'audio/mp4',
       method: 'GET',

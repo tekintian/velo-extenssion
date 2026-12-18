@@ -14,7 +14,7 @@
  */
 
 import { logger } from '@/lib/logger'
-import { extractBaseName } from '@/lib/naming'
+import { extractBaseName, resolveDownloadFileName } from '@/lib/naming'
 import type { MediaItem, DashPair, DashRole } from './types'
 import { buildConfig, DEFAULT_CONFIG, processPlaylist, resolveMediaVariant } from '@/engine/hls/hls-filter'
 import type { ProcessResult } from '@/engine/hls/types'
@@ -744,7 +744,7 @@ export function startSniffer(): void {
             // === 页面级反馈所需上下文（提升到 IIFE 外层，供 .catch 分支复用） ===
             // toastTabId: 最终接收页面提示的标签页（弹窗场景会切换为 opener）
             let toastTabId = pushTabId
-            const toastFileName = pushFileName || pushUrl
+            let toastFileName = pushFileName || pushUrl
             const clientLabel = hasPushClient ? 'velo' : cfg.client
 
             void (async () => {
@@ -784,6 +784,15 @@ export function startSniffer(): void {
                   }
                 }
               } catch { /* opener tab may not exist */ }
+
+              // 提示文案必须与最终落盘文件名同源：index.m3u8 / 播放器壳标题这类坏名
+              // 会被 resolveDownloadFileName 回退到页面标题，提示里也要显示同一个名字
+              const resolvedToastName = resolveDownloadFileName({
+                fileName: pushFileName,
+                pageTitle: title,
+                url: pushUrl,
+              })
+              if (resolvedToastName) toastFileName = resolvedToastName
 
               // 页面级反馈（第一阶段）：浏览器下载已被接管，立即告知用户正在发送，
               // 避免用户点击后页面毫无变化、误以为下载没开始
@@ -1585,7 +1594,12 @@ function handleFtpOrFileRequest(
             }
           } catch { /* cookies API may fail */ }
           const clientLabel = hasPushClient ? 'velo' : cfg.client
-          const toastFileName = fileName || details.url
+          // 与 sendToDownloadClient 同源校验：提示文案也要显示最终落盘文件名
+          const toastFileName = resolveDownloadFileName({
+            fileName,
+            pageTitle: title,
+            url: details.url,
+          }) ?? fileName ?? details.url
           notifyDownloadPushed(tabId, {
             status: 'pending',
             fileName: toastFileName,

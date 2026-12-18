@@ -136,8 +136,11 @@ export async function sendToDownloadClient(
   const pushClient = pushClientInstance
   const pushConnected = !!pushClient?.isConnected()
   // 文件名统一校验：content script 可能传入播放器壳标题（「视频播放」/「正在播放」），
-  // 桌面端据此命名会得到无意义文件名，这里一律回退到页面标题 / URL baseName
+  // 桌面端据此命名会得到无意义文件名，这里一律回退到页面标题 / URL baseName。
+  // m3u8 场景下必须固定名兜底（带 .m3u8 后缀，浏览器/aria2/ndm 直接落盘也是正确扩展名；
+  // 桌面端会按 merge_format 重写扩展名），否则会按 URL 取到 index.m3u8
   const finalName = resolveDownloadFileName({ fileName, pageTitle: extra?.title, url })
+    ?? (isHlsMedia(url, extra?.contentType) ? 'velo_video.m3u8' : undefined)
 
   if (pushClient && (!extra?.autoHandoff || pushConnected)) {
     try {
@@ -708,6 +711,15 @@ export async function sendToVelo(
   }
 
   const isM3u8 = isHlsMedia(url, finalExtra?.contentType)
+  // 最后一道防线：所有直连 velo 的推送都必须用校验后的文件名，
+  // URL 末段（index.m3u8 / playlist.m3u8 / 哈希名）绝不能直接落到桌面端。
+  // m3u8 场景下文件名留空，桌面端会回退到 filename_from_url（即 index.m3u8），
+  // 因此这里必须给固定名兜底；普通文件留空则允许桌面端按 URL 自行命名。
+  const finalName = resolveDownloadFileName({
+    fileName,
+    pageTitle: finalExtra?.title,
+    url,
+  }) ?? (isM3u8 ? 'velo_video' : undefined)
   const msg = {
     version: 1,
     token: '',
@@ -723,7 +735,7 @@ export async function sendToVelo(
     post_data: finalExtra?.requestBody ?? undefined,
     headers: buildVeloHeaders(finalExtra, cfg.headerLevel),
     options: {
-      filename: fileName ?? undefined,
+      filename: finalName,
       output_dir: undefined as string | undefined,
       merge_format: isM3u8 ? (_cachedConfig.mergeFormat ?? 'ts') : '',
       extra_headers: undefined as Record<string, string> | undefined,
@@ -752,8 +764,9 @@ export async function sendToVeloM3u8(
     title?: string | undefined
   },
 ): Promise<VeloPushOutcome> {
-  // 与 sendToDownloadClient 同源校验：坏文件名（播放器壳标题/哈希名）一律回退
-  const finalName = resolveDownloadFileName({ fileName, pageTitle: extra?.title, url: baseUrl })
+  // 与 sendToDownloadClient 同源校验：坏文件名（播放器壳标题/哈希名）一律回退；
+  // m3u8 留空时桌面端会回退到 filename_from_url（index.m3u8），必须固定名兜底
+  const finalName = resolveDownloadFileName({ fileName, pageTitle: extra?.title, url: baseUrl }) ?? 'velo_video'
   const msg = {
     version: 1,
     token: '',
@@ -763,7 +776,7 @@ export async function sendToVeloM3u8(
     base_url: baseUrl || undefined,
     headers: buildVeloHeaders(extra, cfg.headerLevel),
     options: {
-      filename: finalName ?? undefined,
+      filename: finalName,
       output_dir: undefined as string | undefined,
       merge_format: _cachedConfig.mergeFormat ?? 'ts',
       extra_headers: undefined as Record<string, string> | undefined,
@@ -941,8 +954,9 @@ export async function sendToVeloDash(
     title?: string | undefined
   },
 ): Promise<VeloPushOutcome> {
-  // 与其它推送入口同源校验：DASH 场景 fileName 也可能来自 URL 末段 / 播放器壳标题
-  const finalName = resolveDownloadFileName({ fileName, pageTitle: extra?.title, url: videoUrl })
+  // 与其它推送入口同源校验：DASH 场景 fileName 也可能来自 URL 末段 / 播放器壳标题；
+  // 留空时桌面端会回退到 URL 推断名，这里固定名兜底
+  const finalName = resolveDownloadFileName({ fileName, pageTitle: extra?.title, url: videoUrl }) ?? 'velo_video'
   const msg = {
     version: 1,
     token: '',
@@ -1011,12 +1025,12 @@ export async function pushHls(
     throw new Error('Push client not initialized')
   }
   // buildFileName 只取 URL 末段（index.m3u8 / playlist.m3u8 这类技术名），
-  // 必须再过一次统一校验：坏名回退页面标题 → URL 路径，避免桌面端出现 index_noads.mp4
+  // 必须再过一次统一校验：坏名回退页面标题 → URL 路径，避免桌面端出现 index_cleaned.mp4
   const fileName = resolveDownloadFileName({
     fileName: buildFileName(descriptor),
     pageTitle: extra?.title,
     url: descriptor.url,
-  })
+  }) ?? 'velo_video'
   const level = _cachedConfig.headerLevel
   const msg = {
     action: 'push_m3u8' as const,
@@ -1028,7 +1042,7 @@ export async function pushHls(
     method: normalizeDownloadMethod(descriptor.method),
     headers: buildVeloHeaders(extra, level),
     options: {
-      filename: fileName || undefined,
+      filename: fileName,
       output_dir: undefined as string | undefined,
       merge_format: options?.mergeFormat ?? _cachedConfig.mergeFormat ?? 'ts',
       extra_headers: undefined as Record<string, string> | undefined,
@@ -1048,12 +1062,13 @@ export async function pushNormal(
     throw new Error('Push client not initialized')
   }
   const isM3u8 = descriptor.contentType?.includes('mpegurl') || descriptor.ext === '.m3u8'
-  // 同 pushHls：URL 末段（index.m3u8 / 哈希名）不是可用文件名，统一回退页面标题
+  // 同 pushHls：URL 末段（index.m3u8 / 哈希名）不是可用文件名，统一回退页面标题；
+  // m3u8 留空会让桌面端回退 filename_from_url（index.m3u8），必须固定名兜底
   const fileName = resolveDownloadFileName({
     fileName: buildFileName(descriptor),
     pageTitle: extra?.title,
     url: descriptor.url,
-  })
+  }) ?? (isM3u8 ? 'velo_video' : undefined)
   const level = _cachedConfig.headerLevel
   const msg = {
     action: 'push_normal' as const,
@@ -1065,7 +1080,7 @@ export async function pushNormal(
     method: normalizeDownloadMethod(descriptor.method),
     headers: buildVeloHeaders(extra, level),
     options: {
-      filename: fileName || undefined,
+      filename: fileName ?? undefined,
       output_dir: undefined as string | undefined,
       merge_format: isM3u8 ? (_cachedConfig.mergeFormat ?? 'ts') : '',
       extra_headers: undefined as Record<string, string> | undefined,
