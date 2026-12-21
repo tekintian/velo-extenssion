@@ -14,10 +14,8 @@
  */
 
 import { logger } from '@/lib/logger'
-import { extractBaseName } from '@/lib/naming'
+import { resolvePlainDownloadFileName } from '@/lib/naming'
 import type { MediaItem, DashPair, DashRole } from './types'
-import { buildConfig, DEFAULT_CONFIG, processPlaylist, resolveMediaVariant } from '@/engine/hls/hls-filter'
-import type { ProcessResult } from '@/engine/hls/types'
 import { persistentStorage } from '@/lib/storage'
 import { settingsStore } from '@/lib/storage'
 import { DEFAULT_SETTINGS } from '@/types'
@@ -37,6 +35,8 @@ import { extFromContentType, mimeFromExt } from './mime-table'
 import { isNonMediaDownloadExt } from './download-whitelist'
 import { parseRequestBody } from './post-body-parser'
 import { getDeleteKeyDown } from './delete-key-state'
+import { getCachedDownloadConfig, getPushClient, sendToDownloadClient } from './download-client'
+import { decideDownloadHandoff, pruneHandoffRecords } from './download-handoff'
 
 /** NDM 的 B 正则：媒体扩展名（嗅探所有音视频，但 .ts 分片除外 — 太多无意义） */
 const MEDIA_EXT_RE = /^(?:FLV|SWF|MP3|MP4|M4V|F4F|F4V|M4A|M4S|MPG|MPEG|MPEG4|MPE|AVI|WMV|WMA|WAV|WAVE|ASF|RM|RAM|OGG|OGV|OGM|OGA|MOV|MID|MIDI|3GP|3GPP|QT|WEBM|TS|MKV|AAC|MP2T|MPEGTS|RMVB|VTT|SRT|M3U8|M3U)$/i
@@ -154,13 +154,330 @@ let initialized = false
 let onBeforeRequestListener: ((details: chrome.webRequest.OnBeforeRequestDetails) => chrome.webRequest.BlockingResponse | undefined) | null = null
 let onBeforeSendHeadersListener: ((details: chrome.webRequest.OnBeforeSendHeadersDetails) => undefined) | null = null
 let onHeadersReceivedListener: ((details: chrome.webRequest.OnHeadersReceivedDetails) => undefined) | null = null
+let onDownloadCreatedListener: ((item: chrome.downloads.DownloadItem) => void) | null = null
+
+/**
+ * 自动接管去重表：下载 URL → 最近一次成功接管的时间戳
+ *
+ * 用户在短时间内重复点击同一个下载链接时，浏览器会重复创建下载条目；
+ * 窗口内命中的条目直接取消，避免 velo 侧重复建任务、也避免浏览器重复落盘。
+ */
+const handoffDedupeMap = new Map<string, number>()
+
+/**
+ * 近期请求头快照（URL → 认证头集合）
+ *
+ * 下载接管发生在 downloads.onCreated 阶段，此时该下载请求的 onBeforeSendHeaders
+ * 已经执行完（浏览器要先拿到响应头才会判定为下载），因此可以从这里取到浏览器
+ * 真实发出的 User-Agent / Accept / Accept-Language / x-* / Authorization，
+ * 避免推送内容只带 Origin/Referer 而导致需要自定义头的站点下载失败。
+ */
+const recentHeadersMap = new Map<string, { headers: Record<string, string>; at: number }>()
+/** 快照有效期：下载点击到 onCreated 通常 <1s，60s 足以覆盖慢站点 */
+const RECENT_HEADERS_TTL_MS = 60_000
+/** 快照上限：超出后按插入顺序淘汰最旧条目，避免长会话内存膨胀 */
+const RECENT_HEADERS_MAX = 300
+
+function rememberRequestHeaders(url: string, headers: Record<string, string>): void {
+  // 重新插入保证 Map 插入顺序即「最近使用顺序」（超限时淘汰最旧条目）
+  recentHeadersMap.delete(url)
+  recentHeadersMap.set(url, { headers, at: Date.now() })
+  // 只在超限时淘汰，避免每个请求都全表扫描（重页面每秒可达数百请求）
+  while (recentHeadersMap.size > RECENT_HEADERS_MAX) {
+    const oldest = recentHeadersMap.keys().next().value
+    if (oldest === undefined) break
+    recentHeadersMap.delete(oldest)
+  }
+}
+
+function takeRecentRequestHeaders(url: string): Record<string, string> | undefined {
+  const entry = recentHeadersMap.get(url)
+  if (!entry) return undefined
+  if (Date.now() - entry.at > RECENT_HEADERS_TTL_MS) {
+    recentHeadersMap.delete(url)
+    return undefined
+  }
+  return entry.headers
+}
+
+/**
+ * 浏览器身份头兜底（UA / Accept-Language）
+ *
+ * 没有捕获到请求头快照时（例如 SW 刚重启、下载来自未经过 webRequest 的通道），
+ * 至少要把浏览器 UA 与语言带给下载客户端，否则大量站点会直接拒绝请求或返回 HTML。
+ */
+function buildBrowserIdentityHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {}
+  if (typeof navigator === 'undefined') return headers
+  if (navigator.userAgent) headers['User-Agent'] = navigator.userAgent
+  const langs = navigator.languages?.length
+    ? navigator.languages
+    : navigator.language
+      ? [navigator.language]
+      : []
+  if (langs.length > 0) {
+    headers['Accept-Language'] = langs
+      .map((lang, i) => (i === 0 ? lang : `${lang};q=${Math.max(0.1, 1 - i * 0.1).toFixed(1)}`))
+      .join(',')
+  }
+  return headers
+}
+
+/**
+ * 汇总下载所需的 Cookie
+ *
+ * 顺序：下载地址域 → 页面域。同名 Cookie 以「下载地址域」为准（跨域同名时
+ * 目标服务器只认自己的那份），页面域的其它 Cookie 补齐——很多站点的下载接口
+ * 依赖页面会话 Cookie（如 send.now 的分享会话），只查下载域名会全部丢失。
+ */
+async function collectRequestCookies(url: string, pageUrl?: string): Promise<string | undefined> {
+  const pairs: string[] = []
+  const seenNames = new Set<string>()
+  for (const target of [url, pageUrl]) {
+    if (!target || !/^https?:\/\//i.test(target)) continue
+    try {
+      const list = await chrome.cookies.getAll({ url: target })
+      for (const cookie of list) {
+        if (seenNames.has(cookie.name)) continue
+        seenNames.add(cookie.name)
+        pairs.push(`${cookie.name}=${cookie.value}`)
+      }
+    } catch {
+      // 无 cookies 权限或 URL 非法
+    }
+  }
+  return pairs.length > 0 ? pairs.join('; ') : undefined
+}
+
+/** 下载接管状态（background → content script 的 downloadPushed 消息载荷） */
+interface DownloadPushPayload {
+  readonly status: 'success' | 'queued' | 'pending_confirm' | 'unconfirmed' | 'failed'
+  readonly fileName: string
+  readonly client: string
+  readonly message?: string | undefined
+}
+
+/**
+ * 把接管状态回传给发起下载的页面显示 toast
+ *
+ * 下载可能由任意标签页发起（downloads.onCreated 只给 referrer，没有 tabId），
+ * 优先定位 referrer 对应的标签页，定位不到时退回当前活跃标签页。
+ */
+async function sendDownloadPushedMessage(tabId: number, payload: DownloadPushPayload): Promise<void> {
+  const message = { type: 'downloadPushed', payload }
+  if (tabId >= 0) {
+    try {
+      await chrome.tabs.get(tabId)
+      await chrome.tabs.sendMessage(tabId, message, { frameId: 0 }).catch(() => undefined)
+      return
+    } catch {
+      // 标签页已关闭，退回活跃标签页
+    }
+  }
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+    if (activeTab?.id != null) {
+      await chrome.tabs.sendMessage(activeTab.id, message, { frameId: 0 }).catch(() => undefined)
+    }
+  } catch {
+    // 无可回传的标签页
+  }
+}
+
+function notifyDownloadPushed(tabId: number, payload: DownloadPushPayload): void {
+  void sendDownloadPushedMessage(tabId, payload).catch(() => undefined)
+}
+
+/**
+ * 通过 referrer 定位发起下载的标签页（找不到返回 -1）
+ *
+ * 不能用 `chrome.tabs.query({ url: referrer })`：该参数按 match pattern 解析，
+ * 带 query string 的 URL（`?a=1&b=2`）不是合法 pattern 会抛错。这里改为
+ * 遍历标签页做「完全相等 → 同源」两级匹配。
+ */
+async function resolveSourceTabId(referrer: string | undefined): Promise<number> {
+  if (!referrer || !/^https?:\/\//i.test(referrer)) return -1
+  let refOrigin: string
+  try {
+    refOrigin = new URL(referrer).origin
+  } catch {
+    return -1
+  }
+  try {
+    const tabs = await chrome.tabs.query({})
+    const exact = tabs.find((tab) => tab.id != null && tab.url === referrer)
+    if (exact?.id != null) return exact.id
+    const sameOrigin = tabs.find((tab) => {
+      if (tab.id == null || !tab.url) return false
+      try {
+        return new URL(tab.url).origin === refOrigin
+      } catch {
+        return false
+      }
+    })
+    if (sameOrigin?.id != null) return sameOrigin.id
+  } catch {
+    // tabs 查询失败
+  }
+  return -1
+}
+
+/** 取消浏览器原生下载条目（扩展已接管），并清理下载列表中的残留 */
+function cancelBrowserDownload(downloadId: number): Promise<void> {
+  return new Promise((resolve) => {
+    chrome.downloads.cancel(downloadId, () => {
+      const cancelError = chrome.runtime.lastError
+      if (cancelError) {
+        // 下载可能已经完成（小文件秒落盘），此时取消无效但仍需清理列表
+        logger.warn('[sniffer] cancel browser download failed, id:', downloadId, cancelError.message)
+      } else {
+        logger.info('[sniffer] browser download canceled (handed off to download client), id:', downloadId)
+      }
+      chrome.downloads.erase({ id: downloadId }, () => {
+        void chrome.runtime.lastError
+        resolve()
+      })
+    })
+  })
+}
+
+function pruneHandoffDedupe(now: number): void {
+  pruneHandoffRecords(handoffDedupeMap, now)
+}
+
+/**
+ * 浏览器下载自动接管（downloads.onCreated）
+ *
+ * 为什么以 downloads.onCreated 作为触发点：
+ *   - 只有浏览器真正开始下载时才会触发；页面被动加载的子资源（图片/JS/接口轮询）
+ *     永远不会命中，从根上避免「用户仅浏览页面就被下载客户端接管」
+ *   - onHeadersReceived 阶段的嗅探只负责「是否进入媒体面板」，不负责推送
+ *   - 覆盖范围完整：普通文件、媒体文件、URL 无扩展名的分享页下载链接（如 send.now）
+ *     都统一走这里，不再依赖扩展名白名单猜意图
+ *
+ * 裁决规则见 `decideDownloadHandoff`（纯函数，有单元测试覆盖）；
+ * 本函数只负责 IO：取配置 / 定位来源标签页 / 推送 / 取消浏览器下载 / 回传状态。
+ */
+async function autoHandoffDownload(item: chrome.downloads.DownloadItem): Promise<void> {
+  const url = item.finalUrl || item.url
+  const now = Date.now()
+  pruneHandoffDedupe(now)
+
+  const pushConnected = !!getPushClient()?.isConnected()
+  // 同步缓存：`initCachedDownloadConfig()` 在 startSniffer 之前已 await 完成，
+  // 之后由 storage.onChanged 实时同步，因此这里读到的配置与 storage 一致；
+  // 用同步读还能保证「裁决 + 占位」在任何 await 之前完成，消除并发事件竞态
+  const cfg = getCachedDownloadConfig()
+  const decision = decideDownloadHandoff({
+    url,
+    mime: item.mime || '',
+    byExtensionId: item.byExtensionId,
+    deleteKeyDown: getDeleteKeyDown(),
+    pushConnected,
+    client: cfg.client,
+    lastHandoffAt: handoffDedupeMap.get(url),
+    now,
+  })
+  const clientLabel = pushConnected ? 'velo' : cfg.client
+  const rawName = item.filename ? item.filename.split(/[\\/]/).pop() ?? '' : ''
+
+  if (decision === 'keep-browser') {
+    logger.debug('[sniffer] keep browser download:', url.slice(0, 80), 'mime:', item.mime || '-', 'client:', cfg.client)
+    return
+  }
+
+  if (decision === 'cancel-duplicate') {
+    // 同一 URL 的重复下载（连点、站点一次触发多个下载）：先到的那次已负责推送，
+    // 这里直接取消浏览器条目，避免 velo 侧重复建任务、浏览器重复落盘
+    logger.info('[sniffer] download already handed off recently, cancel duplicate browser download:', url.slice(0, 80))
+    await cancelBrowserDownload(item.id)
+    notifyDownloadPushed(-1, { status: 'success', fileName: rawName, client: clientLabel })
+    return
+  }
+
+  // 先占位再推送：并发的同 URL 下载在推送返回前就能被识别为重复，避免竞态导致多次推送
+  handoffDedupeMap.set(url, now)
+  logger.info('[sniffer] auto handoff download:', 'url:', url.slice(0, 100), 'client:', clientLabel, 'mime:', item.mime || '-')
+
+  const tabId = await resolveSourceTabId(item.referrer)
+  let pageUrl: string | undefined = item.referrer || undefined
+  let title: string | undefined
+  if (tabId >= 0) {
+    try {
+      const tab = await chrome.tabs.get(tabId)
+      title = tab.title || undefined
+      pageUrl = tab.url || pageUrl
+    } catch {
+      // 标签页已关闭
+    }
+  }
+
+  const cookies = await collectRequestCookies(url, pageUrl)
+  // 认证头：优先用浏览器真实发出的请求头快照（重定向时最终 URL 可能没有快照，
+  // 再退回原始 URL 的快照），缺失项用浏览器身份头兜底。
+  // Accept 缺省补 `*/*`（与 aria2/curl 默认一致），避免服务器按内容协商返回 HTML。
+  const captured = takeRecentRequestHeaders(url) ?? takeRecentRequestHeaders(item.url)
+  const requestHeaders: Record<string, string> = {
+    ...buildBrowserIdentityHeaders(),
+    ...captured,
+  }
+  if (!requestHeaders['Accept']) requestHeaders['Accept'] = '*/*'
+
+  // 普通下载的文件名以下载地址末段为第一优先级（见 resolvePlainDownloadFileName），
+  // 页面标题/分享短码只作为兜底；全部无信息量时返回 undefined，交给桌面端按
+  // Content-Disposition / 自身规则命名，避免把分享短码写进文件名
+  const fileName = resolvePlainDownloadFileName({ url, suggestedName: rawName, pageTitle: title })
+  // toast 展示用：解析失败时退回浏览器建议名，至少让用户看到自己点的那个条目
+  const displayName = fileName ?? rawName
+
+  try {
+    const result = await sendToDownloadClient(url, fileName, {
+      contentType: item.mime || undefined,
+      pageUrl,
+      cookies,
+      title,
+      requestHeaders,
+      contentLength: item.totalBytes > 0 ? String(item.totalBytes) : undefined,
+      fileNameIsFinal: true,
+    })
+    // 「未确认」同样不能放回浏览器：桌面端可能已建任务，浏览器再落盘就是重复下载
+    if (!result.success && !result.unconfirmed) {
+      // 推送明确失败 → 撤销占位，浏览器下载继续，后续再点同一链接可以重新接管
+      handoffDedupeMap.delete(url)
+      logger.warn('[sniffer] auto handoff failed, keep browser download:', result.message, url.slice(0, 80))
+      notifyDownloadPushed(tabId, { status: 'failed', fileName: displayName, client: clientLabel, message: result.message })
+      return
+    }
+    handoffDedupeMap.set(url, Date.now())
+    await cancelBrowserDownload(item.id)
+    if (result.unconfirmed) {
+      notifyDownloadPushed(tabId, { status: 'unconfirmed', fileName: displayName, client: clientLabel, message: result.message })
+    } else if (result.queued) {
+      notifyDownloadPushed(tabId, { status: 'queued', fileName: displayName, client: clientLabel, message: result.message })
+    } else if (result.pending) {
+      notifyDownloadPushed(tabId, { status: 'pending_confirm', fileName: displayName, client: clientLabel, message: result.message })
+    } else {
+      notifyDownloadPushed(tabId, { status: 'success', fileName: displayName, client: clientLabel })
+    }
+  } catch (e) {
+    handoffDedupeMap.delete(url)
+    logger.warn('[sniffer] auto handoff error, keep browser download:', (e as Error).message, url.slice(0, 80))
+    notifyDownloadPushed(tabId, { status: 'failed', fileName: displayName, client: clientLabel, message: (e as Error).message })
+  }
+}
 
 export function startSniffer(): void {
   if (initialized) return
   initialized = true
 
   onBeforeRequestListener = (details: chrome.webRequest.OnBeforeRequestDetails): chrome.webRequest.BlockingResponse | undefined => {
-    if (details.tabId < 0 || details.frameId < 0) return undefined
+    // 只按 tabId 过滤，不要求 frameId >= 0：
+    //   - 页面主文档 / iframe 发起的请求：tabId >= 0，frameId >= 0
+    //   - 专用 Web Worker 发起的请求（央视 live.worker.js 等）：tabId 归属所在标签页，
+    //     但 frameId 可能是 -1（请求不直接属于某个 frame）。旧实现把这类请求整体丢弃，
+    //     导致 Worker 内拉取的 m3u8 完全嗅探不到，HLS 广告检测链路彻底断开。
+    //   - 扩展自身 / Service Worker 请求：tabId 恒为 -1，仍然被排除
+    if (details.tabId < 0) return undefined
     if (!details.url) return undefined
 
     const protocol = getProtocol(details.url)
@@ -236,25 +553,38 @@ export function startSniffer(): void {
   // 这样请求中途 Delete 键状态变化不会影响该请求的拦截决策
   // （在 onHeadersReceived 阶段读取 pending.isKeyDown 决定是否跳过）
   onBeforeSendHeadersListener = (details: chrome.webRequest.OnBeforeSendHeadersDetails): undefined => {
-    const pending = pendingRequests.get(details.requestId)
-    if (!pending) return undefined
     const authHeaders: Record<string, string> = {}
-    let requestContentType: string | undefined
     if (details.requestHeaders) {
       for (const h of details.requestHeaders) {
         const lower = h.name.toLowerCase()
+        // 记录浏览器真实发出的认证头，供普通下载接管时原样透传：
+        // UA/Accept/Accept-Language 决定服务器返回内容，x-*/Authorization 常见于
+        // 防盗链与私有下载接口（如 x-requested-with、x-csrf-token、Bearer 令牌）
         if (
           lower === 'user-agent'
           || lower.startsWith('x-')
           || lower === 'authorization'
           || lower === 'accept'
           || lower === 'accept-language'
+          || lower === 'referer'
+          || lower === 'origin'
         ) {
           authHeaders[h.name] = h.value ?? ''
         }
+      }
+    }
+    if (/^https?:/i.test(details.url) && Object.keys(authHeaders).length > 0) {
+      rememberRequestHeaders(details.url, authHeaders)
+    }
+
+    const pending = pendingRequests.get(details.requestId)
+    if (!pending) return undefined
+    let requestContentType: string | undefined
+    if (details.requestHeaders) {
+      for (const h of details.requestHeaders) {
         // 提取 POST body 的 Content-Type（NDM bg.js T() 函数从请求头取 Content-Type）
         // 用于 multipart boundary 恢复
-        if (lower === 'content-type') {
+        if (h.name.toLowerCase() === 'content-type') {
           requestContentType = h.value ?? undefined
         }
       }
@@ -519,16 +849,17 @@ export function startSniffer(): void {
           return undefined
         }
 
-        // === 非媒体下载：不拦截、不自动推送，交由浏览器原生下载 ===
-        // 下载只允许由用户主动点击触发（面板/页面中的下载按钮），嗅探阶段绝不自动推送，
-        // 否则用户仅浏览页面就会被下载客户端接管，且部分站点的下载无法取消。
-        // 非媒体下载（白名单 ext / attachment / force-download CT）也不进入媒体面板。
+        // === 非媒体下载：不进入媒体面板 ===
+        // 白名单 ext / attachment / force-download CT 属于「下载资源」，不该出现在媒体面板里。
+        // 是否被下载客户端接管不在这里决定：接管统一由 downloads.onCreated 裁决
+        // （只有浏览器真正开始下载时才触发），嗅探阶段绝不主动推送，
+        // 否则用户仅浏览页面就会被下载客户端接管。
         const isNonMediaDownload =
           (isWhitelistExt || isAttachment || isForceDownloadCT) &&
           !isMediaExt &&
           !isVideoAudioCT
         if (isNonMediaDownload) {
-          logger.debug('[sniffer] non-media download, letting browser handle:', ext, pending.url.slice(0, 80))
+          logger.debug('[sniffer] non-media download, not added to media panel:', ext, pending.url.slice(0, 80))
           pendingRequests.delete(details.requestId)
           return undefined
         }
@@ -613,7 +944,10 @@ export function startSniffer(): void {
             logger.info('[sniffer][DIAG-0] dispatching m3u8 to processor, tabId:', pending.tabId, 'url:', pending.url.slice(0, 100))
             void _m3u8ProcessHandler(pending.url, pending.tabId, pending.requestHeaders)
           } else {
-            void processM3u8InBackground(pending.url, pending.tabId, pending.requestHeaders)
+            // 处理器由 background.ts 在 startSniffer 之前注入，此处正常不可达。
+            // 不做本地兜底处理：嗅探链路与页面 hook 链路必须共用同一处理入口，
+            // 否则会出现两套各自缺少去重/超时预算的实现相互漂移。
+            logger.warn('[sniffer] m3u8 processor not injected, drop m3u8:', pending.url.slice(0, 100))
           }
         }
       } catch (e) {
@@ -707,9 +1041,16 @@ export function startSniffer(): void {
     }
   })
 
-  // downloads.onCreated 不再拦截浏览器原生下载：
-  // 下载只由用户在面板/页面中主动点击后经消息通道推送到下载客户端，
-  // 嗅探阶段不自动推送，也不取消用户自己发起的浏览器下载。
+  // downloads.onCreated — 浏览器下载自动接管
+  // 只有「浏览器真正开始下载」才会触发，页面被动加载的子资源不会命中，
+  // 因此这里可以放心接管：用户主动点击下载链接 → 推送下载客户端 → 取消浏览器下载。
+  // 判定细节见 autoHandoffDownload 的裁决顺序注释。
+  onDownloadCreatedListener = (item) => {
+    void autoHandoffDownload(item).catch((e) => {
+      logger.warn('[sniffer] autoHandoffDownload failed:', (e as Error).message)
+    })
+  }
+  chrome.downloads.onCreated.addListener(onDownloadCreatedListener)
 
   // action.onClicked — 工具栏开关嗅探 (移植自 NDM bg.js V.M + task #8)
   // NDM 行为：点击图标 → 切换 badge 显隐 → 广播给当前 tab 所有 content script
@@ -768,193 +1109,18 @@ export function stopSniffer(): void {
     )
     onHeadersReceivedListener = null
   }
+  if (onDownloadCreatedListener) {
+    chrome.downloads.onCreated.removeListener(onDownloadCreatedListener)
+    onDownloadCreatedListener = null
+  }
 
   pendingRequests.clear()
+  handoffDedupeMap.clear()
   logger.info('[sniffer] webRequest listeners removed, sniffer stopped')
 }
 
 export function isSnifferRunning(): boolean {
   return initialized
-}
-
-/**
- * 后台处理 m3u8（不替换播放流，只清洗 + 广播报告给 badge）
- *
- * MV3 限制：webRequest 不能修改响应体，所以无法替换播放流。
- * 方案：sniffer 检测到 m3u8 请求后，后台 fetch m3u8 文本 → processPlaylist
- *      → 存 cleaned context → 广播 hlsFilterReport + hlsFilterResult 给 badge
- *      badge 显示广告检测结果 + 下载按钮 + AdSkipper
- */
-async function processM3u8InBackground(m3u8Url: string, tabId: number, sniffedHeaders?: Record<string, string>): Promise<void> {
-  try {
-    // 0. 检查 HLS 过滤是否启用（合并 DEFAULT_SETTINGS 防止旧版 settings 缺字段）
-    const stored = await settingsStore.get<typeof DEFAULT_SETTINGS>()
-    const settings = { ...DEFAULT_SETTINGS, ...stored }
-    if (!settings.enableHlsAdFilter) {
-      logger.info('[sniffer] HLS filter disabled, skip m3u8 processing')
-      return
-    }
-
-    // 1. fetch m3u8 文本（携带认证头：Referer + Cookie + requestHeaders）
-    const fetchHeaders: Record<string, string> = {}
-    try {
-      const cookieList = await chrome.cookies.getAll({ url: m3u8Url })
-      if (cookieList.length > 0) {
-        fetchHeaders['Cookie'] = cookieList.map((c) => `${c.name}=${c.value}`).join('; ')
-      }
-    } catch { /* ignore */ }
-    if (sniffedHeaders) {
-      for (const [name, value] of Object.entries(sniffedHeaders)) {
-        fetchHeaders[name] = value
-      }
-    }
-    const fetchInit: RequestInit = { cache: 'no-store' }
-    if (Object.keys(fetchHeaders).length > 0) {
-      fetchInit.headers = fetchHeaders
-    }
-    const MAX_FETCH_RETRIES = 3
-    const FETCH_RETRY_BASE_MS = 500
-    let res: Response | null = null
-    for (let attempt = 1; attempt <= MAX_FETCH_RETRIES; attempt++) {
-      try {
-        res = await fetch(m3u8Url, fetchInit)
-        if (res.ok) break
-        logger.warn('[sniffer] fetch m3u8 failed:', res.status, 'attempt:', attempt)
-        res = null
-      } catch (fetchErr) {
-        logger.warn('[sniffer] fetch m3u8 threw:', (fetchErr as Error).message, 'attempt:', attempt)
-        res = null
-      }
-      if (attempt < MAX_FETCH_RETRIES) {
-        const delay = FETCH_RETRY_BASE_MS * Math.pow(2, attempt - 1)
-        await new Promise((r) => setTimeout(r, delay))
-      }
-    }
-    if (!res) {
-      logger.error('[sniffer] fetch m3u8 failed after', MAX_FETCH_RETRIES, 'retries, url:', m3u8Url.slice(0, 120))
-      return
-    }
-    const text = await res.text()
-    logger.info('[sniffer] m3u8 fetched, len:', text.length, 'url:', m3u8Url.slice(0, 80))
-
-    // 2. 构建 pageHost
-    let pageHost = ''
-    try {
-      pageHost = new URL(m3u8Url).host
-    } catch {
-      // ignore
-    }
-
-    // 3. 构建运行时配置（合并全部用户配置）— 静态 import 避免 SW import() 限制
-    logger.info('[sniffer] step 3: buildConfig...')
-    const fpCfg = (await persistentStorage.get<Record<string, unknown>>('hlsFilterConfig')) ?? {}
-    const cfg = await buildConfig(
-      {
-        ...DEFAULT_CONFIG,
-        enabled: true,
-        logToConsole: (fpCfg.logToConsole as boolean) ?? false,
-        enableFingerprint: (fpCfg.enableFingerprint as boolean) ?? false,
-        fingerprintMode: ((fpCfg.fingerprintMode as string) ?? 'suspicious-only') as 'off' | 'suspicious-only' | 'all',
-        autoLearnFingerprints: (fpCfg.autoLearnFingerprints as boolean) ?? true,
-        remoteFingerprintsUrl: (fpCfg.remoteFingerprintsUrl as string) ?? '',
-        scoreThreshold: (fpCfg.scoreThreshold as number) ?? 3,
-        mode: ((fpCfg.mode as string) ?? 'm3u8-file') as import('@/engine/hls/types').AdDeliveryMode,
-        urlPatterns: (fpCfg.urlPatterns as string[]) ?? [],
-        keepDiscontinuityOnGap: (fpCfg.keepDiscontinuityOnGap as boolean) ?? true,
-      },
-      pageHost,
-    )
-    logger.info('[sniffer] step 3 done: buildConfig')
-
-    // 4. processPlaylist
-    logger.info('[sniffer] step 4: processPlaylist...')
-    const raw = await processPlaylist(text, m3u8Url, m3u8Url, cfg)
-    // master 列表下钻：主列表只有变体索引，广告在变体媒体列表里。
-    // 下钻后的地址与原文同时供检测与下载上下文使用，避免把主列表当地址。
-    let result: ProcessResult | null = raw
-    let mediaUrl = m3u8Url
-    if (raw.mode === 'master') {
-      const variant = await resolveMediaVariant(text, m3u8Url, cfg)
-      if (!variant) {
-        logger.info('[sniffer] master playlist has no usable variant, url:', m3u8Url.slice(0, 100))
-        return
-      }
-      mediaUrl = variant.url
-      result = await processPlaylist(variant.text, variant.url, m3u8Url, cfg)
-    }
-    logger.info('[sniffer] step 4 done: mode:', result.mode, 'ads:', 'report' in result ? (result.report as { ads?: number })?.ads ?? 0 : 0)
-
-    // 5. 输出阶段 — 由 _m3u8ProcessHandler 接管（background.ts 注入的 veloProcessM3u8）
-    // 注：原 _m3u8OutputHandler 分支已删除（setM3u8OutputHandler 从未被调用，始终为 null）
-
-    // --- 默认输出流程 ---
-
-    // 5a. 广播报告给 badge
-    if (result.report) {
-      try {
-        await chrome.tabs.sendMessage(tabId, {
-          type: 'hlsFilterReport',
-          report: result.report,
-        })
-      } catch {
-        // badge 未注入 — 忽略
-      }
-    }
-
-    // 5b. 广播给 badge（下载按钮 + AdSkipper 区间）
-    //     页面播放链路永不替换数据源，播放器拿到的始终是原始 m3u8，
-    //     cleaned 只供下载/推送链路使用
-    const hasCleaned = 'cleaned' in result && typeof result.cleaned === 'string'
-    const skipRanges = ('adRanges' in result ? result.adRanges : []) as Array<{ start: number; end: number; duration: number }>
-    if (hasCleaned || skipRanges.length > 0) {
-      const baseName = extractBaseName(mediaUrl)
-      let pageTitle = ''
-      try {
-        const tab = await chrome.tabs.get(tabId)
-        pageTitle = tab?.title?.trim() || ''
-      } catch { /* ignore */ }
-      // cleanedReady 必须与落盘结果同源：未落盘就下发下载入口，点击只会报「无待下载」
-      let cleanedReady = false
-      if (hasCleaned && result && 'cleaned' in result && typeof result.cleaned === 'string') {
-        try {
-          const ctx = {
-            cleaned: result.cleaned,
-            baseName,
-            pageTitle,
-            report: result.report,
-            segments: 'segments' in result ? result.segments : [],
-            reasons: 'reasons' in result ? result.reasons : {},
-            pageHost,
-            baseUrl: mediaUrl,
-            detectedAt: Date.now(),
-            playback: 'original' as const,
-          }
-          const CLEANED_KEY = 'hlsLastCleaned'
-          const all = (await persistentStorage.get<Record<string, typeof ctx>>(CLEANED_KEY)) ?? {}
-          all[String(tabId)] = ctx
-          await persistentStorage.set(CLEANED_KEY, all)
-          cleanedReady = true
-        } catch (e) {
-          logger.warn('[sniffer] persist cleaned context failed:', (e as Error).message)
-        }
-      }
-      try {
-        await chrome.tabs.sendMessage(tabId, {
-          type: 'hlsFilterResult',
-          adRanges: skipRanges,
-          baseName,
-          pageTitle,
-          report: result.report,
-          cleanedReady,
-        })
-        logger.info('[sniffer] hlsFilterResult broadcasted:', skipRanges.length, 'ranges, baseName:', baseName, 'cleanedReady:', cleanedReady, 'pageTitle:', pageTitle ? pageTitle.slice(0, 40) : '(empty)')
-      } catch (e) {
-        logger.warn('[sniffer] broadcast hlsFilterResult failed:', (e as Error).message)
-      }
-    }
-  } catch (e) {
-    logger.error('[sniffer] processM3u8InBackground failed:', (e as Error).message, (e as Error).stack)
-  }
 }
 
 export function getMediaItems(tabId: number): MediaItem[] {

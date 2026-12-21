@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { extractBaseName, isBadName, resolveDownloadFileName, stripMediaExt } from '@/lib/naming'
+import { extractBaseName, isBadName, resolveDownloadFileName, resolvePlainDownloadFileName, isFileLikeName, fileNameFromUrl, stripMediaExt } from '@/lib/naming'
 
 describe('naming', () => {
   describe('extractBaseName', () => {
@@ -192,6 +192,109 @@ describe('naming', () => {
           url: 'not-a-url',
         }),
       ).toBeUndefined()
+    })
+  })
+
+  describe('isFileLikeName', () => {
+    it('带真实扩展名的资源名判定为 true', () => {
+      expect(isFileLikeName('Navicat_Premium_17.3.4_[TNT].dmg')).toBe(true)
+      expect(isFileLikeName('setup_v2.1.0.exe')).toBe(true)
+      expect(isFileLikeName('我的电影.mp4')).toBe(true)
+    })
+    it('无扩展名的分享短码判定为 false', () => {
+      expect(isFileLikeName('ccpi6l1c6zb7')).toBe(false)
+    })
+
+    it('页面/脚本后缀判定为 false', () => {
+      expect(isFileLikeName('download.php')).toBe(false)
+      expect(isFileLikeName('index.html')).toBe(false)
+      expect(isFileLikeName('api.json')).toBe(false)
+    })
+
+    it('纯哈希 / 纯数字主体判定为 false', () => {
+      expect(isFileLikeName('d6be5c66a74ed4aa0b90a12fbdd5e352.zip')).toBe(false)
+      expect(isFileLikeName('20240101.zip')).toBe(false)
+    })
+
+    it('技术段主体判定为 false', () => {
+      expect(isFileLikeName('index.zip')).toBe(false)
+    })
+
+    it('空名 / 仅扩展名判定为 false', () => {
+      expect(isFileLikeName('')).toBe(false)
+      expect(isFileLikeName('.zip')).toBe(false)
+      expect(isFileLikeName('abc.')).toBe(false)
+    })
+  })
+
+  describe('fileNameFromUrl', () => {
+    it('百分号解码 URL 末段', () => {
+      expect(fileNameFromUrl('https://dl.usercdn.com/d/abc/Navicat_Premium_17.3.4_%5BTNT%5D.dmg'))
+        .toBe('Navicat_Premium_17.3.4_[TNT].dmg')
+    })
+
+    it('忽略 query string', () => {
+      expect(fileNameFromUrl('https://x.com/f/setup.exe?token=abc')).toBe('setup.exe')
+    })
+
+    it('忽略末尾斜杠', () => {
+      expect(fileNameFromUrl('https://x.com/f/setup.exe/')).toBe('setup.exe')
+    })
+
+    it('非法 URL 返回空串', () => {
+      expect(fileNameFromUrl('not-a-url')).toBe('')
+    })
+  })
+
+  describe('resolvePlainDownloadFileName', () => {
+    it('优先使用 URL 末段的真实文件名（send.now 场景）', () => {
+      expect(
+        resolvePlainDownloadFileName({
+          url: 'https://dl4130.usercdn.com/d/izyvttgc6cosj4l43ftfjgvd3pakwfo2le6ifpxn7c5eqhhxrw6lnr6i6hs7max3jlofqst2/Navicat_Premium_17.3.4_%5BTNT%5D.dmg',
+          suggestedName: 'ccpi6l1c6zb7',
+          pageTitle: 'ccpi6l1c6zb7',
+        }),
+      ).toBe('Navicat_Premium_17.3.4_[TNT].dmg')
+    })
+
+    it('URL 末段是脚本页时回退到浏览器建议名', () => {
+      expect(
+        resolvePlainDownloadFileName({
+          url: 'https://site.com/download.php?id=9',
+          suggestedName: '真实名字.zip',
+        }),
+      ).toBe('真实名字.zip')
+    })
+
+    it('URL 末段是分享短码时回退到浏览器建议名', () => {
+      expect(
+        resolvePlainDownloadFileName({
+          url: 'https://send.now/ccpi6l1c6zb7',
+          suggestedName: '安装包.dmg',
+        }),
+      ).toBe('安装包.dmg')
+    })
+
+    it('URL 与建议名都不可用时回退到页面标题', () => {
+      expect(
+        resolvePlainDownloadFileName({
+          url: 'https://send.now/ccpi6l1c6zb7',
+          suggestedName: 'ccpi6l1c6zb7',
+          pageTitle: 'Navicat Premium 17 下载',
+        }),
+      ).toBe('Navicat Premium 17 下载')
+    })
+
+    it('全部无信息量时返回 undefined（交给桌面端命名）', () => {
+      expect(
+        resolvePlainDownloadFileName({ url: 'https://send.now/ccpi6l1c6zb7', suggestedName: 'ccpi6l1c6zb7' }),
+      ).toBeUndefined()
+    })
+
+    it('清理文件名中的非法字符', () => {
+      expect(
+        resolvePlainDownloadFileName({ url: 'https://x.com/f/a:b%3Fc.zip' }),
+      ).toBe('a_b_c.zip')
     })
   })
 

@@ -10,6 +10,7 @@ import type { DownloadClientConfig } from '@/background/media/types'
 import { registerMediaHandlers } from '@/background/media/handler'
 import { buildConfig, DEFAULT_CONFIG, processPlaylist, resolveMediaVariant } from '@/engine/hls/hls-filter'
 import { registerHlsHandlers } from '@/background/hls/handler'
+import { hlsProcessedBy, markHlsProcessed } from '@/background/hls/recent'
 import { registerDashHandlers } from '@/background/dash/handler'
 import { loadRemoteCacheFromStorage } from '@/engine/hls/hls-rules'
 import { migrateAdFilterKeys } from '@engine/shared/storage'
@@ -19,6 +20,7 @@ import { persistentStorage, settingsStore } from '@/lib/storage'
 import type { Settings } from '@/types'
 import { extractBaseName } from '@/lib/naming'
 import { initSeedSitesIfNeeded } from '@/engine/hls/hls-sites'
+import { fetchWithTimeout } from '@/lib/net'
 import { getExtensionBuildInfo } from '@/lib/build-info'
 
 export default defineBackground({
@@ -248,8 +250,10 @@ async function initBackground(): Promise<void> {
     void tryAutoConnect()
   }
 
-  startSniffer()
+  // 先注入 m3u8 处理器再启动嗅探：startSniffer 注册 webRequest 监听后，
+  // 首个 m3u8 事件可能在微任务间隙到达，顺序颠倒会让该事件落到已删除的兜底路径。
   setM3u8ProcessHandler(veloProcessM3u8)
+  startSniffer()
 
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create(
@@ -355,6 +359,25 @@ async function tryAutoConnect(force = false): Promise<ProbeResult & { connected?
 }
 
 /**
+ * m3u8 拉取单次超时（毫秒）
+ *
+ * 央视等直播 CDN 存在异常节点：实测某个节点 9s 后才返回 504，
+ * 无超时的 fetch 会把整条检测链路拖过页面 hook 的等待窗口。
+ * 超时即 abort 并换节点重试，而不是继续等同一个坏节点。
+ */
+const M3U8_FETCH_TIMEOUT_MS = 6000
+
+/**
+ * 正在处理的 m3u8 任务键（`tabId|url`）
+ *
+ * 直播播放器会按固定间隔轮询同一个 m3u8。若某个 CDN 节点响应极慢，
+ * 每一轮轮询都会新起一次完整处理（拉取 + 下钻 + 指纹），任务不断堆积：
+ * 既成倍放大对该 CDN 的压力，也让角标/跳过结果越来越滞后。
+ * 同一个 URL 在同一标签页只允许一个在途任务，重复触发直接丢弃。
+ */
+const inflightM3u8Tasks = new Set<string>()
+
+/**
  * 统一 m3u8 处理入口（移植自 NDM bg.js X.i + V.V m3u8 分支）
  *
  * 对齐 NDM 行为：
@@ -372,13 +395,35 @@ async function veloProcessM3u8(
   tabId: number,
   sniffedHeaders?: Record<string, string>,
 ): Promise<void> {
+  const taskKey = `${tabId}|${m3u8Url}`
+  if (inflightM3u8Tasks.has(taskKey)) {
+    logger.info('[velo] m3u8 already processing, skip duplicate trigger, url:', m3u8Url.slice(0, 100))
+    return
+  }
+  inflightM3u8Tasks.add(taskKey)
   try {
     logger.info('[velo][DIAG-1] veloProcessM3u8 entered, url:', m3u8Url.slice(0, 100), 'tabId:', tabId)
+    // 双链路去重：同一 m3u8 刚被页面 hook 链路（handler.ts processHlsPlaylist）成功处理过，
+    // 则本链路直接放弃——两条链路产出完全一致的区间与报告，重复执行只会翻倍解析与
+    // 分片首帧拉取。只跳过「另一条链路」的登记，本链路自己的登记必须继续处理，
+    // 否则直播区间不再随播放列表轮询更新。
+    if (tabId >= 0 && hlsProcessedBy(tabId, m3u8Url) === 'hook') {
+      logger.info('[velo] m3u8 already processed by page hook, skip sniffer path, url:', m3u8Url.slice(0, 100))
+      return
+    }
+    // 总开关以 settings.enableHlsAdFilter 为准，与 bridge 链路（handler.ts）保持一致。
+    // 旧实现只看 hlsFilterConfig.enableAdSkip（页面跳过子开关），导致用户关闭
+    // 「HLS 广告过滤」总开关后，嗅探链路仍继续检测并下发区间，广告照样被跳过。
+    const stored = await settingsStore.get<Partial<Settings>>()
+    if (stored?.enableHlsAdFilter === false) {
+      logger.info('[velo] HLS filter disabled by settings, skip m3u8 processing')
+      return
+    }
     const hlsCfg = (await persistentStorage.get<Record<string, unknown>>('hlsFilterConfig')) ?? {}
     const enableFilter = (hlsCfg.enableAdSkip as boolean) ?? true
     const scoreThreshold = (hlsCfg.scoreThreshold as number) ?? 3
     if (!enableFilter) {
-      logger.info('[velo] filter disabled, skip m3u8 processing')
+      logger.info('[velo] page ad-skip disabled, skip m3u8 processing')
       return
     }
 
@@ -406,26 +451,24 @@ async function veloProcessM3u8(
     if (Object.keys(fetchHeaders).length > 0) {
       fetchInit.headers = fetchHeaders
     }
-    const MAX_FETCH_RETRIES = 3
-    const FETCH_RETRY_BASE_MS = 500
-    let resp: Response | null = null
-    for (let attempt = 1; attempt <= MAX_FETCH_RETRIES; attempt++) {
-      try {
-        resp = await fetch(m3u8Url, fetchInit)
-        if (resp.ok) break
-        logger.warn('[velo] fetch m3u8 failed:', resp.status, 'attempt:', attempt)
-        resp = null
-      } catch (fetchErr) {
-        logger.warn('[velo] fetch m3u8 threw:', (fetchErr as Error).message, 'attempt:', attempt)
-        resp = null
-      }
-      if (attempt < MAX_FETCH_RETRIES) {
-        const delay = FETCH_RETRY_BASE_MS * Math.pow(2, attempt - 1)
-        await new Promise((r) => setTimeout(r, delay))
-      }
+    const MAX_FETCH_RETRIES = 2
+    let resp: Response
+    try {
+      resp = await fetchWithTimeout(m3u8Url, {
+        init: fetchInit,
+        timeoutMs: M3U8_FETCH_TIMEOUT_MS,
+        retries: MAX_FETCH_RETRIES,
+        label: `m3u8 ${m3u8Url.slice(0, 80)}`,
+        onRetry: (attempt, err) => {
+          logger.warn('[velo] fetch m3u8 retry', attempt, 'reason:', err.message)
+        },
+      })
+    } catch (fetchErr) {
+      logger.error('[velo] fetch m3u8 failed after', MAX_FETCH_RETRIES, 'attempts:', (fetchErr as Error).message, 'url:', m3u8Url.slice(0, 120))
+      return
     }
-    if (!resp) {
-      logger.error('[velo] fetch m3u8 failed after', MAX_FETCH_RETRIES, 'retries, url:', m3u8Url.slice(0, 120))
+    if (!resp.ok) {
+      logger.error('[velo] fetch m3u8 returned', resp.status, 'url:', m3u8Url.slice(0, 120))
       return
     }
     const text = await resp.text()
@@ -548,10 +591,18 @@ async function veloProcessM3u8(
         logger.warn('[velo][DIAG-3FAIL] hlsFilterResult send failed, tabId:', tabId, 'baseName:', baseName, 'err:', (e as Error).message)
       }
     }
+    // 登记本次成功处理：页面 hook 链路（handler.ts processHlsPlaylist）在时间窗内
+    // 看到该登记会直接跳过，避免同一份播放列表被两条链路各解析一遍。
+    if (tabId >= 0 && resolved.mode !== 'disabled') {
+      markHlsProcessed(tabId, m3u8Url, 'sniffer')
+    }
+
     // 嗅探阶段只负责清洗与展示下载入口，绝不自动推送下载：
     // 下载统一由用户点击面板/角标按钮后经消息通道触发。
   } catch (e) {
     logger.error('[velo] HLS processing failed:', (e as Error).message)
+  } finally {
+    inflightM3u8Tasks.delete(taskKey)
   }
 }
 

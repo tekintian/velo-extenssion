@@ -149,6 +149,15 @@ function isM3u8ContentType(contentType: string): boolean {
 }
 
 /**
+ * 单次检测等待上限（毫秒）
+ *
+ * 后台最坏路径：master 下钻 6s（硬预算）+ 指纹阶段 3s 预算（批次内单请求 2.5s 上限）
+ * + 落盘与广播，合计约 12s。这里留出余量，避免「后台其实成功了但结果被提前丢弃」。
+ * 该等待是 fire-and-forget 的：页面播放器不会因此阻塞。
+ */
+const BRIDGE_TIMEOUT_MS = 15000
+
+/**
  * 发给 background 过滤，返回广告检测结果（区间 + 报告）
  *
  * 页面播放链路只做检测，绝不替换播放器拿到的 m3u8 响应：
@@ -162,23 +171,20 @@ async function detectPlaylistAdRanges(
   baseUrl: string,
 ): Promise<{ adRanges?: Array<{ start: number; end: number; duration: number }>; report?: unknown } | null> {
   try {
-    const MAX_BRIDGE_RETRIES = 3
-    const BRIDGE_TIMEOUT_MS = 5000
-    const BRIDGE_RETRY_BASE_MS = 500
-    for (let attempt = 1; attempt <= MAX_BRIDGE_RETRIES; attempt++) {
-      const result = await sendToBridge(text, baseUrl, BRIDGE_TIMEOUT_MS)
-      if (result !== null || attempt === MAX_BRIDGE_RETRIES) {
-        if (attempt > 1 && result !== null) {
-          logger.info('[AdClear HLS] detect succeeded on retry:', attempt)
-        }
-        return result
-      }
-      logger.warn('[AdClear HLS] detect bridge returned null, retrying:', attempt)
-      if (attempt < MAX_BRIDGE_RETRIES) {
-        await new Promise((r) => setTimeout(r, BRIDGE_RETRY_BASE_MS * attempt))
-      }
+    // 不做应用层重试：bridge 已对 sendMessage 做 3 次重试（覆盖 SW 冷启动），
+    // 在这里重试只会把整套后台处理（下钻 + 指纹拉取）重复执行一遍，
+    // 既翻倍拉长等待时间，又成倍增加 CDN 压力。
+    const startedAt = Date.now()
+    const result = await sendToBridge(text, baseUrl, BRIDGE_TIMEOUT_MS)
+    if (result === null) {
+      logger.warn(
+        '[AdClear HLS] detect got no result after',
+        Date.now() - startedAt,
+        'ms, baseUrl:',
+        baseUrl.slice(0, 80),
+      )
     }
-    return null
+    return result
   } catch (e) {
     logger.warn('[AdClear HLS] detect error:', (e as Error).message)
     return null
@@ -210,7 +216,14 @@ async function sendToBridge(
     window.postMessage({ __adclear: reqId, type: 'processHlsPlaylist', text, baseUrl, pageUrl: location.href }, '*')
     setTimeout(() => {
       window.removeEventListener('message', handler)
-      logger.warn('[AdClear HLS] detect timeout, no bridge response')
+      logger.warn(
+        '[AdClear HLS] detect timeout, no bridge response after',
+        timeoutMs,
+        'ms, reqId:',
+        reqId,
+        'baseUrl:',
+        baseUrl.slice(0, 80),
+      )
       resolve(null)
     }, timeoutMs)
   })

@@ -839,6 +839,22 @@
   "push_pending_confirm": {
     "message": "velo received the request; the download starts after you confirm it in velo"
   },
+  "download_handoff_success": {
+    "message": "✓ Download taken over by $CLIENT$",
+    "placeholders": {
+      "CLIENT": {
+        "content": "$1"
+      }
+    }
+  },
+  "download_handoff_failed": {
+    "message": "Auto handoff failed, browser download kept ($REASON$)",
+    "placeholders": {
+      "REASON": {
+        "content": "$1"
+      }
+    }
+  },
   "push_client_not_ready": {
     "message": "Push client is not ready (please complete pairing with velo on the download settings page)"
   },

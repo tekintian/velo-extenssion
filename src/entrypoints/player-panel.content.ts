@@ -949,7 +949,7 @@ export default defineContentScript({
           visible?: boolean
           mimeType?: string
           url?: string
-          status?: 'pending' | 'success' | 'failed'
+          status?: 'success' | 'queued' | 'pending_confirm' | 'unconfirmed' | 'failed'
           fileName?: string
           client?: string
           message?: string
@@ -997,6 +997,12 @@ export default defineContentScript({
       // task #15: alert() 3 步排查引导
       if (msg.type === 'veloConnectionFailed') {
         showConnectionFailureAlert()
+      }
+
+      // 浏览器下载被下载客户端自动接管 → 页面内状态提示
+      // background 在取消浏览器下载之后回传，用户需要知道「文件去哪了」
+      if (msg.type === 'downloadPushed') {
+        showDownloadPushedToast(msg.payload)
       }
 
       return false
@@ -1145,6 +1151,38 @@ export default defineContentScript({
           toast.style.opacity = '0'
           setTimeout(() => toast.remove(), 200)
         }, durationMs)
+      }
+    }
+
+    /**
+     * 下载自动接管状态提示
+     *
+     * background 取消浏览器下载后回传 downloadPushed 消息：
+     * 用户点击的下载链接被下载客户端接管，必须在页面里给出明确反馈，
+     * 否则「点了下载却没有任何反应」会被当成扩展故障。
+     *
+     * @param payload background 回传的接管状态
+     */
+    function showDownloadPushedToast(payload: {
+      status?: 'success' | 'queued' | 'pending_confirm' | 'unconfirmed' | 'failed'
+      fileName?: string
+      client?: string
+      message?: string
+    } | undefined): void {
+      const status = payload?.status ?? 'success'
+      const fileName = payload?.fileName ?? ''
+      const client = payload?.client || 'velo'
+      const nameSuffix = fileName ? `：${fileName}` : ''
+      if (status === 'queued') {
+        showToast(`⏳ ${i18n('download_queued')}${nameSuffix}`, 'info', 8000)
+      } else if (status === 'pending_confirm') {
+        showToast(`✓ ${i18n('push_pending_confirm')}${nameSuffix}`, 'info', 8000)
+      } else if (status === 'unconfirmed') {
+        showToast(i18n('push_unconfirmed'), 'info', 8000)
+      } else if (status === 'failed') {
+        showToast(`${i18n('download_handoff_failed', payload?.message ?? 'unknown')}${nameSuffix}`, 'error', 10000)
+      } else {
+        showToast(`${i18n('download_handoff_success', client)}${nameSuffix}`, 'success', 5000)
       }
     }
 

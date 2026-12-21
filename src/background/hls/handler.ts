@@ -7,13 +7,13 @@
  *     background 调用 engine/hls 处理，返回清洗结果
  *
  *   返回结构（content script 用）:
- *     { mode, url?, cleaned?, report, segments?, adRanges? }
+ *     { mode, url?, report, segments?, adRanges? }
  *     - mode='disabled'        HLS 过滤关闭，content script 原样放行
- *     - mode='master'          master 列表，content script 原样放行（递归处理 variants）
+ *     - mode='master'          master 列表且无可用变体，content script 原样放行
  *     - mode='no-ads'          无广告，原样放行
- *     - mode='passthrough'     调试模式，原样放行（但返回 reasons/adRanges 供 UI）
- *     - mode='m3u8-file'        返回 cleaned m3u8 文本，content script 可下载
- *     - mode='data-url'        返回 data: URL，content script 可直接播放
+ *     - mode='m3u8-file'       一次处理同时产出 cleaned（仅落盘）与 adRanges（页面跳过）
+ *
+ *   页面播放器数据源永不被替换：只下发 adRanges，由 badge 按区间 seek 跳过。
  */
 
 import { registerHandler } from '@/background/messaging/router'
@@ -22,6 +22,7 @@ import { i18n } from '@/lib/i18n'
 import { PushUnconfirmedError } from '@/background/push-client'
 import { extractBaseName, isBadName, stripMediaExt } from '@/lib/naming'
 import { persistentStorage, settingsStore } from '@/lib/storage'
+import { hlsProcessedBy, markHlsProcessed } from '@/background/hls/recent'
 import type { BackupPayload } from '@/engine/hls/io'
 import { DEFAULT_SETTINGS, type Settings } from '@/types'
 import { buildConfig, DEFAULT_CONFIG, processPlaylist, resolveMediaVariant } from '@/engine/hls/hls-filter'
@@ -231,7 +232,18 @@ export function registerHlsHandlers(): void {
       return { mode: 'disabled' as const }
     }
 
-    // 2. 构建 pageHost
+    // 2. 双链路去重：同一 m3u8 刚被嗅探链路（sniffer.ts）成功处理过则直接返回，
+    //    两条链路产出完全一致的区间与报告，重复执行只会翻倍解析与分片首帧拉取。
+    //    只跳过「另一条链路」的登记：本链路自己的登记必须继续处理，否则直播区间不再更新。
+    const dedupeTabId = _sender.tab?.id ?? -1
+    if (dedupeTabId >= 0 && hlsProcessedBy(dedupeTabId, baseUrl) === 'sniffer') {
+      logger.info('[hls] skip duplicated detection (sniffer already processed), baseUrl:', baseUrl.slice(0, 80))
+      // 嗅探链路已广播 hlsFilterReport / hlsFilterResult，角标与跳过均已就绪，
+      // 本链路只需空手返回；页面侧仅把该响应用于日志，不驱动任何 UI。
+      return { mode: 'no-ads' as const }
+    }
+
+    // 3. 构建 pageHost
     let pageHost = ''
     try {
       if (pageUrl) pageHost = new URL(pageUrl).host
@@ -239,7 +251,7 @@ export function registerHlsHandlers(): void {
       // ignore
     }
 
-    // 3. 构建运行时配置（合并默认 + 用户 + 站点规则）
+    // 4. 构建运行时配置（合并默认 + 用户 + 站点规则）
     try {
       // DEFAULT_CONFIG.logToConsole 跟随 settings.enableLogging
       const stored = await settingsStore.get<typeof DEFAULT_SETTINGS>()
@@ -249,10 +261,13 @@ export function registerHlsHandlers(): void {
       const cfg = await buildConfig(
         {
           ...DEFAULT_CONFIG,
-          // 页面播放链路固定 passthrough：只计算广告区间与报告，绝不产出清洗结果
-          // 投递模式（m3u8-file / data-url）只对媒体下载与推送链路生效，
-          // 播放器数据源必须保持原样（data-url 并非所有播放器支持，且会破坏相对路径解析）
-          mode: 'passthrough' as const,
+          // 一次处理同时产出 adRanges 与 cleaned：
+          //   页面播放只取 adRanges（原始时间轴坐标），cleaned 仅落盘供下载/推送，
+          //   绝不下发给页面播放器（data-url 并非所有播放器支持，且会破坏相对路径解析）。
+          // 旧实现先用 passthrough 算区间、再单独用 m3u8-file 算一次清洗，
+          // 两次检测各自跑指纹校验，指纹预算耗尽点不同会导致「跳过区间」与
+          // 「下载文件剔除的广告」不一致，且把处理耗时整体翻倍。
+          mode: 'm3u8-file' as const,
           enabled: true,
           logToConsole: settings.enableLogging,
           enableFingerprint: (fpCfg.enableFingerprint as boolean) ?? false,
@@ -263,7 +278,7 @@ export function registerHlsHandlers(): void {
         pageHost,
       )
 
-      // 4. 调用 processPlaylist（从嗅探器提取 requestHeaders 供指纹 fetch 认证）
+      // 5. 调用 processPlaylist（从嗅探器提取 requestHeaders 供指纹 fetch 认证）
       let hlsAuthHeaders: Record<string, string> | undefined
       try {
         const tabId = _sender.tab?.id ?? 0
@@ -276,12 +291,10 @@ export function registerHlsHandlers(): void {
       const raw = await processPlaylist(text, baseUrl, pageUrl, cfg, hlsAuthHeaders)
 
       // master 列表下钻：主列表只有变体索引，广告在变体媒体列表里。
-      // 页面链路固定 passthrough，只拿区间与报告，数据源保持原样。
       // 下钻结果一次性复用：检测、区间下发、下载清洗都以它为准，避免重复拉取变体导致
       // 两次解析结果漂移（曾出现 popup 已显示广告数但下发区间为空的错位）。
       let resolved: ProcessResult = raw
       let mediaUrl = baseUrl
-      let mediaText = text
       if (raw.mode === 'master') {
         const variant = await resolveMediaVariant(text, baseUrl, cfg, hlsAuthHeaders)
         if (!variant) {
@@ -289,11 +302,10 @@ export function registerHlsHandlers(): void {
           return { mode: 'master' as const, adRanges: [], report: raw.report }
         }
         mediaUrl = variant.url
-        mediaText = variant.text
         resolved = await processPlaylist(variant.text, variant.url, pageUrl, cfg, hlsAuthHeaders)
       }
 
-      // 5. 广播报告给当前 tab 的 badge content script（阶段 3a）
+      // 6. 广播报告给当前 tab 的 badge content script（阶段 3a）
       if (resolved.report && _sender.tab?.id) {
         try {
           await chrome.tabs.sendMessage(_sender.tab.id, {
@@ -306,9 +318,8 @@ export function registerHlsHandlers(): void {
       }
 
       // 5b. 区间下发统一在第 7 阶段（cleaned 广播）处理：
-      //     本链路是页面 hook 主动请求过滤，响应必然被替换，区间恒空，此处不再重复发送
 
-      // 6. 阶段 3b: 规则自动建议（从命中 reasons 提取 url-pattern 候选）
+      // 7. 阶段 3b: 规则自动建议（从命中 reasons 提取 url-pattern 候选）
       if ('reasons' in resolved && resolved.reasons && Object.keys(resolved.reasons).length > 0) {
         try {
           const considerPageHost = (() => {
@@ -324,8 +335,9 @@ export function registerHlsHandlers(): void {
         }
       }
 
-      // 7. 阶段 3: 页面播放只下发广告区间；清洗结果单独计算并持久化，仅供下载/推送
-      //    页面播放数据源绝不修改（passthrough），广告由 badge 按区间 seek 跳过
+      // 7. 阶段 3: 页面播放只下发广告区间；清洗结果落盘，仅供下载/推送
+      //    页面播放数据源绝不修改，广告由 badge 按区间 seek 跳过
+      //    adRanges 与 cleaned 来自同一次 processPlaylist，二者天然一致
       if (resolved.report && _sender.tab?.id) {
         const adRanges = ('adRanges' in resolved ? resolved.adRanges : []) as Array<{ start: number; end: number; duration: number }>
         const baseName = extractBaseName(mediaUrl)
@@ -335,39 +347,40 @@ export function registerHlsHandlers(): void {
           pageTitle = tab?.title?.trim() || ''
         } catch { /* ignore */ }
 
-        // 下载/推送链路：独立用投递模式算一次清洗结果，失败不影响播放
-        // master 情况必须基于已下钻的实际媒体列表，否则下载到的仍是只有变体索引的主列表。
-        // mediaText/mediaUrl 已在上方一次性解析，此处不再重复下钻拉取变体。
+        // 清洗结果落盘：master 情况下 resolved 已基于下钻后的实际媒体列表，
+        // 不会把只有变体索引的主列表当作下载内容。
+        // 与嗅探链路口径一致：只要检测成功产出 cleaned 就落盘（无广告时同样提供下载入口，
+        // badge 只在 adCount>0 时追加「已过滤 N 条广告」后缀），两条链路不会因去重竞速导致入口时有时无。
         let cleanedReady = false
+        if ('cleaned' in resolved && typeof resolved.cleaned === 'string') {
+          try {
+            const ctx: CleanedContext = {
+              cleaned: resolved.cleaned,
+              baseName,
+              pageTitle,
+              report: resolved.report as CleanedContext['report'],
+              segments: ('segments' in resolved ? resolved.segments : []) as CleanedContext['segments'],
+              reasons: ('reasons' in resolved ? resolved.reasons : {}) as Record<number, string[]>,
+              pageHost,
+              baseUrl: mediaUrl,
+              detectedAt: Date.now(),
+              playback: 'original',
+            }
+            cleanedReady = await persistCleanedContext(_sender.tab.id, ctx)
+          } catch (e) {
+            logger.warn('[hls] persist cleaned context failed:', (e as Error).message)
+          }
+        }
+
+        // 统计：与嗅探链路同一口径，只在确有广告时记录
         if (adRanges.length > 0) {
           try {
-            const dlCfg = await buildConfig(
-              { ...cfg, mode: 'm3u8-file' as const },
+            await recordStats(
+              resolved.report as { ads: number; adDuration: number; contentDuration: number; appliedRule?: { id: string } | null },
               pageHost,
             )
-            const dlResult = await processPlaylist(mediaText, mediaUrl, pageUrl, dlCfg, hlsAuthHeaders)
-            if ('cleaned' in dlResult && typeof dlResult.cleaned === 'string') {
-              const ctx: CleanedContext = {
-                cleaned: dlResult.cleaned,
-                baseName,
-                pageTitle,
-                report: dlResult.report as CleanedContext['report'],
-                segments: ('segments' in dlResult ? dlResult.segments : []) as CleanedContext['segments'],
-                reasons: ('reasons' in dlResult ? dlResult.reasons : {}) as Record<number, string[]>,
-                pageHost,
-                baseUrl: mediaUrl,
-                detectedAt: Date.now(),
-                playback: 'original',
-              }
-              cleanedReady = await persistCleanedContext(_sender.tab.id, ctx)
-            }
-            try {
-              await recordStats(dlResult.report as { ads: number; adDuration: number; contentDuration: number; appliedRule?: { id: string } | null }, pageHost)
-            } catch (e) {
-              logger.warn('[hls] recordStats failed:', (e as Error).message)
-            }
           } catch (e) {
-            logger.warn('[hls] download-mode filter failed:', (e as Error).message)
+            logger.warn('[hls] recordStats failed:', (e as Error).message)
           }
         }
 
@@ -392,14 +405,20 @@ export function registerHlsHandlers(): void {
         }
       }
 
-      // 8. 返回（序列化 Set/Map → array/object 便于跨消息传递）
+      // 8. 登记本次成功处理：嗅探链路（background.ts veloProcessM3u8）在时间窗内
+      //    看到该登记会直接跳过，避免同一份播放列表被两条链路各解析一遍
+      if (dedupeTabId >= 0 && resolved.mode !== 'disabled') {
+        markHlsProcessed(dedupeTabId, baseUrl, 'hook')
+      }
+
+      // 9. 返回（序列化 Set/Map → array/object 便于跨消息传递）
+      //    只回传区间与报告：cleaned 仅落盘供下载/推送，绝不跨消息下发到页面侧
       const ret: Record<string, unknown> = { mode: resolved.mode }
       if ('url' in resolved) ret.url = resolved.url
-      if ('cleaned' in resolved) ret.cleaned = resolved.cleaned
       ret.report = resolved.report
       if ('segments' in resolved) ret.segments = resolved.segments
       if ('adRanges' in resolved) ret.adRanges = resolved.adRanges
-      return ret as { mode: string; url?: string; cleaned?: string; report?: unknown; segments?: unknown; adRanges?: unknown }
+      return ret as { mode: string; url?: string; report?: unknown; segments?: unknown; adRanges?: unknown }
     } catch (e) {
       logger.error('[hls] processHlsPlaylist failed:', (e as Error).message)
       // 失败时返回 disabled，content script 原样放行（不阻塞视频播放）

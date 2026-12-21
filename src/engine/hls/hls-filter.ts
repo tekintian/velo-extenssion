@@ -57,6 +57,32 @@ export const DEFAULT_CONFIG: AdFilterConfig = {
 }
 
 /**
+ * 单次播放列表拉取超时（毫秒）
+ *
+ * 部分 CDN 节点异常时会长时间不响应（实测央视某节点 9s 后才返回 504），
+ * 无上限的 fetch 会把调用方（页面 hook 检测链路）拖过消息超时。
+ */
+const PLAYLIST_FETCH_TIMEOUT_MS = 3000
+
+/**
+ * 指纹校验阶段总预算（毫秒）
+ *
+ * 指纹是「加分项」，不能拖住主链路：分片多、CDN 慢时逐批拉取首帧会线性叠加。
+ * 该预算由「指纹校验」与「auto-learn 入库」两个批次循环共享：
+ * 两者各设一份预算会把最坏耗时翻倍，超过剩余预算即停止后续批次，
+ * 已命中的结果仍然保留。
+ */
+const FINGERPRINT_STAGE_BUDGET_MS = 3000
+
+/**
+ * master 下钻总预算（毫秒）
+ *
+ * 单个变体有超时上限，但多个变体逐个失败仍会线性叠加（5 个变体 × 3s），
+ * 因此下钻整体再设一道预算，耗尽立即放弃，避免死节点上无限等待。
+ */
+const VARIANT_RESOLVE_BUDGET_MS = 6000
+
+/**
  * 构建运行时配置（合并默认 + 用户 + 站点规则）
  */
 export async function buildConfig(
@@ -200,9 +226,16 @@ export async function processPlaylist(
         logger.info('[HLS-AdFilter] fp pass:', fpEnabled ? config.fingerprintMode : 'user-marked-only', 'candidates:', candidates.length, 'cap:', cap)
       }
 
-      // 并行化：10 个一批
+      // 并行化：10 个一批；受总预算约束，超时即放弃剩余批次（指纹仅作加分项）
       const batchSize = 10
+      const fpDeadline = Date.now() + FINGERPRINT_STAGE_BUDGET_MS
       for (let bi = 0; bi < cap; bi += batchSize) {
+        if (Date.now() >= fpDeadline) {
+          if (config.logToConsole) {
+            logger.warn('[HLS-AdFilter] fingerprint pass budget exhausted, checked:', bi, 'of', cap)
+          }
+          break
+        }
         const batch = candidates.slice(bi, Math.min(bi + batchSize, cap))
         const hashes = await Promise.all(batch.map((s) => computeFingerprint(s.url, authHeaders)))
         for (let hi = 0; hi < batch.length; hi++) {
@@ -238,7 +271,14 @@ export async function processPlaylist(
         const learnList = parsed.segments.filter((s) => detection.adSegments.has(s.index))
         const lcap = Math.min(learnList.length, config.maxFingerprintPerPlaylist || 9999)
         let learnedNew = 0
+        const learnDeadline = fpDeadline
         for (let lb = 0; lb < lcap; lb += batchSize) {
+          if (Date.now() >= learnDeadline) {
+            if (config.logToConsole) {
+              logger.warn('[HLS-AdFilter] auto-learn budget exhausted, checked:', lb, 'of', lcap)
+            }
+            break
+          }
           const lbatch = learnList.slice(lb, Math.min(lb + batchSize, lcap))
           const lhashes = await Promise.all(lbatch.map((s) => computeFingerprint(s.url, authHeaders)))
           for (let lh = 0; lh < lbatch.length; lh++) {
@@ -365,10 +405,37 @@ export async function processMasterPlaylist(
   config: AdFilterConfig,
   authHeaders?: Record<string, string>,
   fetcher?: (url: string) => Promise<string>,
+  options?: VariantFetchOptions,
 ): Promise<ProcessResult | null> {
-  const selected = await resolveMediaVariant(masterText, masterUrl, config, authHeaders, fetcher)
+  const selected = await resolveMediaVariant(masterText, masterUrl, config, authHeaders, fetcher, options)
   if (!selected) return null
   return await processPlaylist(selected.text, selected.url, pageUrl, config, authHeaders)
+}
+
+/** master 下钻的可选超时参数 */
+export interface VariantFetchOptions {
+  /** 单个变体拉取超时（毫秒），默认 3000 */
+  readonly timeoutMs?: number
+  /** 整个下钻总预算（毫秒），默认 6000；耗尽后不再尝试剩余变体 */
+  readonly budgetMs?: number
+}
+
+/** 给无法中断的 Promise 加超时上限（注入的 fetcher 无法 abort，只能放弃等待） */
+function raceTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (timeoutMs <= 0) return Promise.reject(new Error(`timeout: ${label}`))
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timeout after ${timeoutMs}ms: ${label}`)), timeoutMs)
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (error) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
 }
 
 /** 解析 master 并下钻到实际媒体列表（返回选中变体的地址与原文） */
@@ -378,16 +445,27 @@ export async function resolveMediaVariant(
   config: AdFilterConfig,
   authHeaders?: Record<string, string>,
   fetcher?: (url: string) => Promise<string>,
+  options?: VariantFetchOptions,
 ): Promise<{ url: string; text: string } | null> {
   const variants = parseMasterPlaylist(masterText, masterUrl)
   if (variants.length === 0) return null
 
+  const perVariantTimeoutMs = options?.timeoutMs ?? PLAYLIST_FETCH_TIMEOUT_MS
+  const deadline = Date.now() + (options?.budgetMs ?? VARIANT_RESOLVE_BUDGET_MS)
+
   const ordered = [...variants].sort((a, b) => b.bandwidth - a.bandwidth)
-  const fetchText = fetcher ?? ((url: string) => fetchPlaylistText(url, authHeaders))
 
   for (const variant of ordered) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      logger.warn('[HLS-AdFilter] master variant resolve budget exhausted:', masterUrl)
+      break
+    }
+    const timeoutMs = Math.max(1, Math.min(perVariantTimeoutMs, remaining))
     try {
-      const text = await fetchText(variant.url)
+      const text = fetcher
+        ? await raceTimeout(fetcher(variant.url), timeoutMs, variant.url)
+        : await fetchPlaylistText(variant.url, authHeaders, timeoutMs)
       if (!text || !/#EXTINF:/i.test(text)) continue
       if (config.logToConsole) {
         logger.info('[HLS-AdFilter] master variant chosen:', variant.url, 'bw:', variant.bandwidth)
@@ -400,16 +478,35 @@ export async function resolveMediaVariant(
   return null
 }
 
-/** 拉取 m3u8 文本（带认证头，供 master 变体下钻使用） */
+/** 拉取 m3u8 文本（带认证头与超时中止，供 master 变体下钻使用） */
 async function fetchPlaylistText(
   url: string,
   authHeaders?: Record<string, string>,
+  timeoutMs = PLAYLIST_FETCH_TIMEOUT_MS,
 ): Promise<string> {
   const init: RequestInit = { cache: 'no-store' }
   if (authHeaders && Object.keys(authHeaders).length > 0) init.headers = authHeaders
-  const resp = await fetch(url, init)
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-  return await resp.text()
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  if (controller) init.signal = controller.signal
+  let timedOut = false
+  const timer = controller
+    ? setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, timeoutMs)
+    : null
+
+  try {
+    const resp = await fetch(url, init)
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+    return await resp.text()
+  } catch (e) {
+    if (timedOut) throw new Error(`timeout after ${timeoutMs}ms`)
+    throw e
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
 }
 
 /** 兼容性 base64 编码（非浏览器环境） */

@@ -81,6 +81,14 @@ export async function sendToDownloadClient(
     title?: string | undefined
     contentLength?: string | undefined
     priority?: string | undefined
+    /**
+     * 调用方已完成文件名解析（普通下载接管场景）
+     *
+     * 普通下载的命名优先级与媒体推送不同（URL 末段优先），调用方用
+     * `resolvePlainDownloadFileName` 解析后必须原样使用，不能再被这里的
+     * 「页面标题优先」规则覆盖，否则又会退回分享短码。
+     */
+    fileNameIsFinal?: boolean | undefined
   },
 ): Promise<{
   success: boolean
@@ -95,8 +103,10 @@ export async function sendToDownloadClient(
   // 桌面端据此命名会得到无意义文件名，这里一律回退到页面标题 / URL baseName。
   // m3u8 场景下必须固定名兜底（带 .m3u8 后缀，浏览器/aria2/ndm 直接落盘也是正确扩展名；
   // 桌面端会按 merge_format 重写扩展名），否则会按 URL 取到 index.m3u8
-  const finalName = resolveDownloadFileName({ fileName, pageTitle: extra?.title, url })
-    ?? (isHlsMedia(url, extra?.contentType) ? 'velo_video.m3u8' : undefined)
+  const finalName = extra?.fileNameIsFinal
+    ? (fileName?.trim() || undefined)
+    : resolveDownloadFileName({ fileName, pageTitle: extra?.title, url })
+      ?? (isHlsMedia(url, extra?.contentType) ? 'velo_video.m3u8' : undefined)
 
   if (pushClient) {
     try {

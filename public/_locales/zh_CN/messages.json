@@ -839,6 +839,22 @@
   "push_pending_confirm": {
     "message": "velo 已收到，等待你在 velo 界面确认后开始下载"
   },
+  "download_handoff_success": {
+    "message": "✓ 已由 $CLIENT$ 接管下载",
+    "placeholders": {
+      "CLIENT": {
+        "content": "$1"
+      }
+    }
+  },
+  "download_handoff_failed": {
+    "message": "自动接管失败，已保留浏览器下载（$REASON$）",
+    "placeholders": {
+      "REASON": {
+        "content": "$1"
+      }
+    }
+  },
   "push_client_not_ready": {
     "message": "推送客户端未就绪（请先在下载设置页完成与 velo 的配对）"
   },

@@ -212,5 +212,46 @@ describe('hls-filter', () => {
       expect(variant!.url).toBe('https://cdn.example.com/720p.m3u8')
       expect(variant!.text).toContain('#EXTINF:')
     })
+
+    it('abandons a hanging variant and descends into the next one', async () => {
+      const cfg = await buildConfig({ ...DEFAULT_CONFIG, mode: 'passthrough' }, 'example.com')
+      const fetched: string[] = []
+      const fetcher = async (url: string): Promise<string> => {
+        fetched.push(url)
+        // 模拟央视异常 CDN 节点：请求长时间挂起，永不返回
+        if (url.includes('720p')) return await new Promise<string>(() => {})
+        return AD_PLAYLIST
+      }
+      const startedAt = Date.now()
+      const result = await processMasterPlaylist(
+        MASTER_PLAYLIST,
+        'https://cdn.example.com/master.m3u8',
+        'https://example.com/video',
+        cfg,
+        undefined,
+        fetcher,
+        { timeoutMs: 60, budgetMs: 400 },
+      )
+      expect(result).not.toBeNull()
+      expect(fetched.length).toBe(2)
+      expect(fetched[1]).toBe('https://cdn.example.com/480p.m3u8')
+      // 单变体超时生效：不会等挂起的请求，整体耗时远小于默认 3s/6s 预算
+      expect(Date.now() - startedAt).toBeLessThan(400)
+    })
+
+    it('returns null once the resolve budget is exhausted by hanging variants', async () => {
+      const cfg = await buildConfig({ ...DEFAULT_CONFIG, mode: 'passthrough' }, 'example.com')
+      const startedAt = Date.now()
+      const variant = await resolveMediaVariant(
+        MASTER_PLAYLIST,
+        'https://cdn.example.com/master.m3u8',
+        cfg,
+        undefined,
+        async () => await new Promise<string>(() => {}),
+        { timeoutMs: 50, budgetMs: 120 },
+      )
+      expect(variant).toBeNull()
+      expect(Date.now() - startedAt).toBeLessThan(400)
+    })
   })
 })

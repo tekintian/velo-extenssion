@@ -90,6 +90,66 @@ function sanitizeFileName(s: string): string {
 const MEDIA_EXT_RE = /\.(mp4|m3u8|ts|flv|mkv|webm|mov|avi|m4v|m4s)$/i
 
 /**
+ * 页面/脚本类扩展名
+ *
+ * URL 末段带这些后缀说明是「页面或接口」而不是资源文件（download.php / index.html），
+ * 不能当作下载文件名使用。
+ */
+const NON_FILE_EXT_RE =
+  /\.(?:php|phtml|asp|aspx|ashx|axd|jsp|jspx|do|action|cgi|pl|html?|shtml|xhtml|js|mjs|json|xml|css|txt)$/i
+
+/**
+ * URL 末段是否为「像资源文件名」的字符串
+ *
+ * 判定条件：有真实扩展名 + 非页面/脚本后缀 + 主体段有信息量
+ * （纯哈希 / 纯数字 / 技术段 / 无字母中文 一律视为无信息量，如 `ccpi6l1c6zb7`）。
+ *
+ * @example
+ *   isFileLikeName('Navicat_Premium_17.3.4_[TNT].dmg') → true
+ *   isFileLikeName('download.php') → false
+ *   isFileLikeName('ccpi6l1c6zb7') → false（无扩展名）
+ */
+export function isFileLikeName(name: string): boolean {
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0 || dot === name.length - 1) return false
+  const ext = name.slice(dot + 1)
+  if (!/^[a-z0-9]{1,12}$/i.test(ext)) return false
+  if (NON_FILE_EXT_RE.test(name)) return false
+  const stem = name.slice(0, dot)
+  if (!stem) return false
+  // 主体段无信息量：哈希 / 纯数字 / 技术段 / 无字母或中文
+  if (/^[0-9a-f]{16,}$/i.test(stem)) return false
+  if (/^[0-9]{4,}$/.test(stem)) return false
+  if (BAD_SEG_RE.test(stem)) return false
+  if (/^[^a-z\u4e00-\u9fa5]*$/i.test(stem)) return false
+  return true
+}
+
+/**
+ * 从 URL 末段提取原始文件名（百分号解码，解码失败保留原样）
+ *
+ * @example
+ *   fileNameFromUrl('https://cdn.x.com/d/abc/Navicat_Premium_17.3.4_%5BTNT%5D.dmg')
+ *     → 'Navicat_Premium_17.3.4_[TNT].dmg'
+ *   fileNameFromUrl('https://send.now/ccpi6l1c6zb7') → 'ccpi6l1c6zb7'
+ */
+export function fileNameFromUrl(url: string): string {
+  try {
+    const u = new URL(url)
+    const segs = u.pathname.replace(/\/+$/, '').split('/').filter(Boolean)
+    const last = segs[segs.length - 1] ?? ''
+    if (!last) return ''
+    try {
+      return decodeURIComponent(last)
+    } catch {
+      return last
+    }
+  } catch {
+    return ''
+  }
+}
+
+/**
  * 剥离媒体扩展名，返回纯名称
  *
  * 用于需要自行拼接后缀的场景（`${stem}_cleaned.m3u8` / `${stem}_cleaned.mp4`），
@@ -132,6 +192,70 @@ export function resolveDownloadFileName(opts: {
     // 后者同样是无信息量名字，必须再校验一次，宁可返回 undefined 交给客户端自行命名
     const base = extractBaseName(url)
     if (!isBadName(base)) return base
+  }
+  return undefined
+}
+
+/**
+ * 无信息量短码（分享码 / 资源 ID）
+ *
+ * 纯字母数字且长度 ≥ 8 的「词元」几乎都是短链码（`ccpi6l1c6zb7`），
+ * 既不像资源文件名，也不像页面标题，不应用作下载文件名。
+ */
+const TOKEN_LIKE_RE = /^[0-9a-z]{8,}$/i
+
+/**
+ * 判断字符串是否「不足以作为下载文件名」
+ *
+ * 比 isBadName 更严格：额外把无扩展名的短码（分享码/资源 ID）判为无信息量。
+ * 用于普通下载文件名兜底链，避免把 `ccpi6l1c6zb7` 这类短码一路传下去。
+ */
+export function isLowInfoName(name: string | undefined): boolean {
+  if (!name) return true
+  if (isBadName(name)) return true
+  if (isFileLikeName(name)) return false
+  return TOKEN_LIKE_RE.test(stripMediaExt(name))
+}
+
+/**
+ * 解析「普通文件下载」（浏览器 downloads.onCreated 接管）的最终文件名
+ *
+ * 与 resolveDownloadFileName 的差别在优先级：普通下载的 URL 末段几乎就是服务器给的
+ * 真实文件名，是最可信的来源，必须优先使用；页面标题/baseName 只能兜底。
+ *
+ * 反例（旧实现踩过的坑）：send.now 分享页 `send.now/ccpi6l1c6zb7` 点下载，
+ * 真实地址是 `dl4130.usercdn.com/d/<hash>/Navicat_Premium_17.3.4_%5BTNT%5D.dmg`，
+ * 旧实现拿页面标题/分享短码当文件名，最终落盘成 `ccpi6l1c6zb7`。
+ *
+ * 优先级：URL 末段（像资源文件名时）> 浏览器建议名（Content-Disposition）> 页面标题 > URL baseName
+ *
+ * @example
+ *   resolvePlainDownloadFileName({
+ *     url: 'https://dl.usercdn.com/d/abc/Navicat_Premium_17.3.4_%5BTNT%5D.dmg',
+ *     suggestedName: 'ccpi6l1c6zb7',
+ *     pageTitle: 'ccpi6l1c6zb7',
+ *   }) → 'Navicat_Premium_17.3.4_[TNT].dmg'
+ *
+ *   resolvePlainDownloadFileName({
+ *     url: 'https://site.com/download.php?id=9',
+ *     suggestedName: '真实名字.zip',
+ *   }) → '真实名字.zip'（URL 末段是脚本页，回退到 Content-Disposition 建议名）
+ */
+export function resolvePlainDownloadFileName(opts: {
+  url?: string | undefined
+  suggestedName?: string | undefined
+  pageTitle?: string | undefined
+}): string | undefined {
+  const { url, suggestedName, pageTitle } = opts
+  if (url) {
+    const fromUrl = fileNameFromUrl(url)
+    if (fromUrl && isFileLikeName(fromUrl)) return sanitizeFileName(fromUrl)
+  }
+  if (suggestedName && !isLowInfoName(suggestedName)) return sanitizeFileName(suggestedName)
+  if (pageTitle && !isLowInfoName(pageTitle)) return sanitizeFileName(pageTitle)
+  if (url) {
+    const base = extractBaseName(url)
+    if (!isLowInfoName(base)) return base
   }
   return undefined
 }

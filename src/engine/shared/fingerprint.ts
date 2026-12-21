@@ -13,6 +13,11 @@ const PREFIX_BYTES = 65536
 const MAX_LEARNED = 5000
 const REMOTE_TTL = 6 * 60 * 60 * 1000
 
+/** 分片首帧拉取超时（毫秒）：节点异常时避免指纹计算无限挂起 */
+const PREFIX_FETCH_TIMEOUT_MS = 2500
+/** 远程指纹库拉取超时（毫秒）：远端不可达时不能拖住整条检测链路 */
+const REMOTE_FETCH_TIMEOUT_MS = 3000
+
 const URL_CACHE_MAX = 1000
 
 const urlCache = new Map<string, string | null>()
@@ -54,8 +59,13 @@ async function loadRemote(remoteUrl: string, force = false): Promise<void> {
   }
   if (!force && remote && Date.now() - remoteLoadedAt < REMOTE_TTL) return
 
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), REMOTE_FETCH_TIMEOUT_MS) : null
   try {
-    const res = await fetch(remoteUrl, { cache: 'no-cache' })
+    const res = await fetch(remoteUrl, {
+      cache: 'no-cache',
+      ...(controller ? { signal: controller.signal } : {}),
+    })
     if (!res.ok) return
     const arr = (await res.json()) as Array<{ hash: string; adName?: string }>
     remote = new Map()
@@ -65,6 +75,8 @@ async function loadRemote(remoteUrl: string, force = false): Promise<void> {
     remoteLoadedAt = Date.now()
   } catch {
     if (!remote) remote = new Map()
+  } finally {
+    if (timer !== null) clearTimeout(timer)
   }
 }
 
@@ -103,6 +115,14 @@ export async function computeFingerprint(url: string, authHeaders?: Record<strin
   const MAX_RETRIES = 2
   const RETRY_BASE_MS = 300
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    let timedOut = false
+    const timer = controller
+      ? setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, PREFIX_FETCH_TIMEOUT_MS)
+      : null
     try {
       const headers: Record<string, string> = { Range: `bytes=0-${PREFIX_BYTES - 1}` }
       if (authHeaders) {
@@ -113,6 +133,7 @@ export async function computeFingerprint(url: string, authHeaders?: Record<strin
       const res = await fetch(url, {
         headers,
         cache: 'no-store',
+        ...(controller ? { signal: controller.signal } : {}),
       })
       if (!res.ok) {
         if (attempt < MAX_RETRIES) {
@@ -131,12 +152,14 @@ export async function computeFingerprint(url: string, authHeaders?: Record<strin
       setUrlCache(url, hashHex)
       return hashHex
     } catch {
-      if (attempt < MAX_RETRIES) {
-        await new Promise((r) => setTimeout(r, RETRY_BASE_MS * attempt))
-        continue
+      if (timedOut || attempt >= MAX_RETRIES) {
+        setUrlCache(url, null)
+        return null
       }
-      setUrlCache(url, null)
-      return null
+      await new Promise((r) => setTimeout(r, RETRY_BASE_MS * attempt))
+      continue
+    } finally {
+      if (timer !== null) clearTimeout(timer)
     }
   }
   setUrlCache(url, null)
