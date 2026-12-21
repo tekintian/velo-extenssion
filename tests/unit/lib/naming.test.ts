@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { extractBaseName, isBadName, resolveDownloadFileName, resolvePlainDownloadFileName, isFileLikeName, fileNameFromUrl, stripMediaExt } from '@/lib/naming'
+import { extractBaseName, isBadName, resolveDownloadFileName, resolvePlainDownloadFileName, isFileLikeName, fileNameFromUrl, stripMediaExt, extFromContentType, pseudoUrlFallbackName } from '@/lib/naming'
 
 describe('naming', () => {
   describe('extractBaseName', () => {
@@ -220,6 +220,11 @@ describe('naming', () => {
       expect(isFileLikeName('index.zip')).toBe(false)
     })
 
+    it('CDN 变换后缀（.image）判定为 false', () => {
+      // 字节系图床把 mp4 也挂在 `~tplv-xxx-image.image` 模板后缀下，不是真实文件格式
+      expect(isFileLikeName('abc~tplv-123-image.image')).toBe(false)
+    })
+
     it('空名 / 仅扩展名判定为 false', () => {
       expect(isFileLikeName('')).toBe(false)
       expect(isFileLikeName('.zip')).toBe(false)
@@ -247,6 +252,15 @@ describe('naming', () => {
   })
 
   describe('resolvePlainDownloadFileName', () => {
+    it('URL 末段是 CDN 变换后缀时回退到浏览器建议名', () => {
+      expect(
+        resolvePlainDownloadFileName({
+          url: 'https://p3-sign.byteimg.com/abc~tplv-123-image.image?mime_type=video_mp4',
+          suggestedName: '真实的视频.mp4',
+        })
+      ).toBe('真实的视频.mp4')
+    })
+
     it('优先使用 URL 末段的真实文件名（send.now 场景）', () => {
       expect(
         resolvePlainDownloadFileName({
@@ -315,4 +329,38 @@ describe('naming', () => {
       expect(`${stripMediaExt('我的电影.mkv')}_cleaned.ts`).toBe('我的电影_cleaned.ts')
     })
   })
+
+  describe('extFromContentType', () => {
+    it('常见 MIME 推断扩展名', () => {
+      expect(extFromContentType('video/mp4')).toBe('.mp4')
+      expect(extFromContentType('video/mp4; charset=binary')).toBe('.mp4')
+      expect(extFromContentType('application/vnd.apple.mpegurl')).toBe('.m3u8')
+      expect(extFromContentType('application/x-rar-compressed')).toBe('.rar')
+    })
+
+    it('泛化 / 缺失 MIME 不推断', () => {
+      expect(extFromContentType('application/octet-stream')).toBeUndefined()
+      expect(extFromContentType(undefined)).toBeUndefined()
+    })
+  })
+
+  describe('pseudoUrlFallbackName', () => {
+    it('CDN 变换后缀 → 按 Content-Type 推断兜底名', () => {
+      expect(
+        pseudoUrlFallbackName('https://p3-sign.byteimg.com/a~tplv-1-image.image?mime_type=video_mp4', 'video/mp4')
+      ).toBe('download.mp4')
+    })
+
+    it('真实后缀 / 脚本页后缀不干预（交给 Content-Disposition）', () => {
+      expect(pseudoUrlFallbackName('https://x.com/a.zip', 'video/mp4')).toBeUndefined()
+      expect(pseudoUrlFallbackName('https://x.com/download.php?id=9', 'application/zip')).toBeUndefined()
+      expect(pseudoUrlFallbackName('https://x.com/noext', 'video/mp4')).toBeUndefined()
+    })
+
+    it('无法推断扩展名时不干预', () => {
+      expect(pseudoUrlFallbackName('https://x.com/a~tplv-1-image.image', 'application/octet-stream')).toBeUndefined()
+      expect(pseudoUrlFallbackName('https://x.com/a~tplv-1-image.image', undefined)).toBeUndefined()
+    })
+  })
+
 })

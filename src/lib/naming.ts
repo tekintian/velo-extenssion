@@ -95,8 +95,91 @@ const MEDIA_EXT_RE = /\.(mp4|m3u8|ts|flv|mkv|webm|mov|avi|m4v|m4s)$/i
  * URL 末段带这些后缀说明是「页面或接口」而不是资源文件（download.php / index.html），
  * 不能当作下载文件名使用。
  */
-const NON_FILE_EXT_RE =
+const PAGE_EXT_RE =
   /\.(?:php|phtml|asp|aspx|ashx|axd|jsp|jspx|do|action|cgi|pl|html?|shtml|xhtml|js|mjs|json|xml|css|txt)$/i
+
+/**
+ * 页面/脚本 + CDN 变换后缀（都不是可用的文件扩展名）
+ *
+ * CDN 变换后缀（`~tplv-xxx-image.image` 里的 `.image`）是图片模板标记，不是真实
+ * 文件格式（字节系图床的 mp4 也会带这个尾巴），必须排除，否则会拿一长串模板名
+ * 当文件名、真实扩展名丢失。
+ */
+const NON_FILE_EXT_RE =
+  /\.(?:php|phtml|asp|aspx|ashx|axd|jsp|jspx|do|action|cgi|pl|html?|shtml|xhtml|js|mjs|json|xml|css|txt|image|watermark)$/i
+
+/**
+ * 真实文件格式扩展名白名单（与桌面端 `fs::sanitize::KNOWN_EXTENSIONS` 保持一致）
+ *
+ * 用于区分「真实文件名后缀」与「CDN 变换 / 路由后缀」。
+ */
+const KNOWN_FILE_EXT_RE =
+  /\.(?:mp4|m4v|mkv|webm|avi|mov|flv|wmv|ts|m4s|m2ts|mpg|mpeg|3gp|rmvb|rm|ogv|vob|asf|mp3|m4a|aac|flac|wav|ogg|oga|opus|wma|amr|ape|midi|jpg|jpeg|png|gif|webp|bmp|svg|ico|tif|tiff|avif|heic|jfif|zip|rar|7z|tar|gz|bz2|xz|zst|lz4|cab|iso|dmg|apk|exe|msi|pkg|deb|rpm|bin|pdf|txt|doc|docx|xls|xlsx|ppt|pptx|csv|epub|mobi|azw3|rtf|md|json|xml|srt|ass|vtt|torrent|m3u8|m3u|html|htm|swf)$/i
+
+/**
+ * 从 Content-Type 推断扩展名（与桌面端 `extension_from_content_type` 对齐）
+ *
+ * @example
+ *   extFromContentType('video/mp4') → '.mp4'
+ *   extFromContentType('application/octet-stream') → undefined
+ */
+export function extFromContentType(ct: string | undefined): string | undefined {
+  if (!ct) return undefined
+  const t = ct.toLowerCase()
+  if (t.includes('mpegurl') || t.includes('m3u8')) return '.m3u8'
+  if (t.includes('mp4')) return '.mp4'
+  if (t.includes('matroska') || t.includes('mkv')) return '.mkv'
+  if (t.includes('x-ms-wmv')) return '.wmv'
+  if (t.includes('x-ms-wma')) return '.wma'
+  if (t.includes('avi')) return '.avi'
+  if (t.includes('webm')) return '.webm'
+  if (t.includes('x-flv') || t.includes('flv')) return '.flv'
+  if (t.includes('quicktime') || t.includes('mov')) return '.mov'
+  if (t.includes('mp3')) return '.mp3'
+  if (t.includes('ogg')) return '.ogg'
+  if (t.includes('aac')) return '.aac'
+  if (t.includes('m4a')) return '.m4a'
+  if (t.includes('wav') || t.includes('wave')) return '.wav'
+  if (t.includes('flac')) return '.flac'
+  if (t.includes('x-rar-compressed') || t.includes('rar')) return '.rar'
+  if (t.includes('x-zip') || t.includes('zip')) return '.zip'
+  if (t.includes('x-7z-compressed') || t.includes('7z')) return '.7z'
+  if (t.includes('x-tar') || t.includes('tar')) return '.tar'
+  if (t.includes('gzip')) return '.gz'
+  if (t.includes('bzip2')) return '.bz2'
+  if (t.includes('pdf')) return '.pdf'
+  return undefined
+}
+
+/**
+ * URL 末段是「非真实文件后缀」时的兜底文件名
+ *
+ * 直连 aria2 / NDM 不设 `out` 时会按「Content-Disposition → URL 末段」命名，
+ * 末段是 `~tplv-xxx-image.image` 就会落盘成 `.image`（mp4 视频被存成图片后缀）。
+ * 判定规则与桌面端一致：末段后缀既不在真实格式白名单、也不是页面/脚本后缀，
+ * 即视为 CDN 变换后缀 → 用 Content-Type 推断真实扩展名；推断不出则返回
+ * undefined，保持客户端默认命名（让 Content-Disposition 优先），避免误覆盖
+ * 服务端给出的真实文件名。
+ *
+ * @example
+ *   pseudoUrlFallbackName('https://x.byteimg.com/a~tplv-1-image.image', 'video/mp4') → 'download.mp4'
+ *   pseudoUrlFallbackName('https://x.com/a.zip', 'video/mp4') → undefined（真实后缀不干预）
+ *   pseudoUrlFallbackName('https://x.com/download.php?id=9', 'application/zip') → undefined（脚本页交给 CD）
+ */
+export function pseudoUrlFallbackName(
+  url: string,
+  contentType?: string | undefined,
+): string | undefined {
+  const name = fileNameFromUrl(url)
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0 || dot === name.length - 1) return undefined
+  const ext = name.slice(dot)
+  // 真实格式 / 页面脚本后缀都不干预（后者交给 Content-Disposition 建议名）
+  if (KNOWN_FILE_EXT_RE.test(ext)) return undefined
+  if (PAGE_EXT_RE.test(ext)) return undefined
+  const inferred = extFromContentType(contentType)
+  return inferred ? `download${inferred}` : undefined
+}
 
 /**
  * URL 末段是否为「像资源文件名」的字符串
@@ -251,7 +334,12 @@ export function resolvePlainDownloadFileName(opts: {
     const fromUrl = fileNameFromUrl(url)
     if (fromUrl && isFileLikeName(fromUrl)) return sanitizeFileName(fromUrl)
   }
-  if (suggestedName && !isLowInfoName(suggestedName)) return sanitizeFileName(suggestedName)
+  // 建议名（Content-Disposition）通常带扩展名（`我的电影.mp4`），而 BAD_NAME_RE 里的
+  // `.*\.mp4` 会误伤，因此校验主体时先剥扩展名，通过后仍返回完整建议名
+  if (suggestedName) {
+    const stem = stripMediaExt(suggestedName)
+    if (stem && !isLowInfoName(stem)) return sanitizeFileName(suggestedName)
+  }
   if (pageTitle && !isLowInfoName(pageTitle)) return sanitizeFileName(pageTitle)
   if (url) {
     const base = extractBaseName(url)

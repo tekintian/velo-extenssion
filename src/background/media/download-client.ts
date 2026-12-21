@@ -18,7 +18,7 @@ import type { DownloadClientConfig, HeaderForwardLevel } from './types'
 import type { MediaDescriptor } from '@/types'
 import { createPushClient, PushUnconfirmedError } from '@/background/push-client'
 import type { PushResult } from '@/background/push-client'
-import { resolveDownloadFileName } from '@/lib/naming'
+import { pseudoUrlFallbackName, resolveDownloadFileName } from '@/lib/naming'
 
 const DOWNLOAD_CONFIG_KEY = 'downloadClientConfig'
 
@@ -241,7 +241,18 @@ export async function sendToAria2(
   if (cfg.rpcSecret) params.push(`token:${cfg.rpcSecret}`)
   params.push([aria2Url])
   const opts: Record<string, string | string[]> = {}
-  if (fileName) opts.out = fileName
+  if (fileName) {
+    opts.out = fileName
+  } else {
+    // 未指定文件名时不设 out，aria2 会按「Content-Disposition → URL 末段」命名；
+    // 末段若是 CDN 变换后缀（`~tplv-xxx-image.image`）就会落盘成 `.image`。
+    // 仅在变换后缀场景按 Content-Type 推断兜底名，真实后缀保持 aria2 默认（CD 优先）
+    const fallback = pseudoUrlFallbackName(aria2Url, extra?.contentType)
+    if (fallback) {
+      logger.info('[download] URL 末段是 CDN 变换后缀，aria2 兜底文件名:', fallback)
+      opts.out = fallback
+    }
+  }
 
   // 构建 HTTP 头：根据 headerLevel 控制转发范围
   const level = cfg.headerLevel ?? 'full'
@@ -459,12 +470,15 @@ function ndmSendPayload(ws: WebSocket, url: string, fileName: string | undefined
   const requestHeaders = extra?.requestHeaders
   const contentLength = extra?.contentLength
   const priority = extra?.priority || 'normal'
+  // 未指定文件名时 NDM 按「Content-Disposition → URL 末段」命名，末段若是 CDN 变换
+  // 后缀（`~tplv-xxx-image.image`）就会落盘成 `.image`；此时按 Content-Type 兜底
+  const outName = fileName || pseudoUrlFallbackName(url, contentType)
 
   let b = `1:${method}\r\n`
   b += `2:${url}\r\n`
   // === NDM V.I: 6: priority (normal/media/hls) ===
   b += `6:${priority}\r\n`
-  if (fileName) b += `4:${fileName}\r\n`
+  if (outName) b += `4:${outName}\r\n`
   // === NDM V.I: 5: pageUrl ===
   if (pageUrl) b += `5:${pageUrl}\r\n`
   if (level !== 'none' && pageUrl) {
@@ -480,8 +494,8 @@ function ndmSendPayload(ws: WebSocket, url: string, fileName: string | undefined
   if (contentType) b += `Content-Type: ${contentType}\r\n`
   if (contentDisposition) {
     b += `Content-Disposition: ${contentDisposition}\r\n`
-  } else if (fileName) {
-    b += `Content-Disposition: attachment; filename="${fileName}"\r\n`
+  } else if (outName) {
+    b += `Content-Disposition: attachment; filename="${outName}"\r\n`
   }
   // === NDM V.I: x-* 自定义头（只推送 x- 开头的头） ===
   // NDM: for (e in a) N(e.toLowerCase(),"x-") && (b += e + ": " + a[e] + "\r\n")
