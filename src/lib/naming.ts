@@ -109,9 +109,19 @@ const NON_FILE_EXT_RE =
   /\.(?:php|phtml|asp|aspx|ashx|axd|jsp|jspx|do|action|cgi|pl|html?|shtml|xhtml|js|mjs|json|xml|css|txt|image|watermark)$/i
 
 /**
+ * CDN 变换标记后缀（`原名~tplv-xxx-image.image`）
+ *
+ * `~` 之后的模板参数不是文件名的一部分。注意与 `fileNameFromUrl` 的剥离保持一致：
+ * 后者会剥掉 `~` 段，因此带 `~` 的末段一律仍视为「有伪后缀」，由桌面端推断真实名。
+ */
+const CDN_MARKER_SUFFIX_RE = /~tplv-[a-z0-9-]*(?:\.[a-z0-9]{1,12})?$/i
+
+/**
  * 真实文件格式扩展名白名单（与桌面端 `fs::sanitize::KNOWN_EXTENSIONS` 保持一致）
  *
  * 用于区分「真实文件名后缀」与「CDN 变换 / 路由后缀」。
+ * 只允许**不含点**的后缀 token，否则 `KNOWN_FILE_EXT_RE.test(name.slice(dot))`
+ * 会被多段后缀（`a.image.php`）的正中间命中而误判为真实格式。
  */
 const KNOWN_FILE_EXT_RE =
   /\.(?:mp4|m4v|mkv|webm|avi|mov|flv|wmv|ts|m4s|m2ts|mpg|mpeg|3gp|rmvb|rm|ogv|vob|asf|mp3|m4a|aac|flac|wav|ogg|oga|opus|wma|amr|ape|midi|jpg|jpeg|png|gif|webp|bmp|svg|ico|tif|tiff|avif|heic|jfif|zip|rar|7z|tar|gz|bz2|xz|zst|lz4|cab|iso|dmg|apk|exe|msi|pkg|deb|rpm|bin|pdf|txt|doc|docx|xls|xlsx|ppt|pptx|csv|epub|mobi|azw3|rtf|md|json|xml|srt|ass|vtt|torrent|m3u8|m3u|html|htm|swf)$/i
@@ -165,18 +175,28 @@ export function extFromContentType(ct: string | undefined): string | undefined {
  *   pseudoUrlFallbackName('https://x.byteimg.com/a~tplv-1-image.image', 'video/mp4') → 'download.mp4'
  *   pseudoUrlFallbackName('https://x.com/a.zip', 'video/mp4') → undefined（真实后缀不干预）
  *   pseudoUrlFallbackName('https://x.com/download.php?id=9', 'application/zip') → undefined（脚本页交给 CD）
+ *   pseudoUrlFallbackName('https://x.com/v.mp4.a.image', 'video/mp4') → 'download.mp4'（多段后缀按最后一段判定）
  */
 export function pseudoUrlFallbackName(
   url: string,
   contentType?: string | undefined,
 ): string | undefined {
+  // 用「未剥离 CDN 标记」的原始末段判定：`a.mp4~tplv-1-image.image` 剥掉 `~` 段后
+  // 虽已是 `a.mp4`，但该地址本身仍是 CDN 模板地址，仍需按 Content-Type 兜底
+  const rawName = rawFileNameFromUrl(url)
+  if (CDN_MARKER_SUFFIX_RE.test(rawName)) {
+    const inferred = extFromContentType(contentType)
+    return inferred ? `download${inferred}` : undefined
+  }
   const name = fileNameFromUrl(url)
   const dot = name.lastIndexOf('.')
   if (dot <= 0 || dot === name.length - 1) return undefined
-  const ext = name.slice(dot)
-  // 真实格式 / 页面脚本后缀都不干预（后者交给 Content-Disposition 建议名）
-  if (KNOWN_FILE_EXT_RE.test(ext)) return undefined
-  if (PAGE_EXT_RE.test(ext)) return undefined
+  // 真实格式 / 页面脚本后缀都不干预（后者交给 Content-Disposition 建议名）。
+  // 必须按「最后一个点之后」的完整后缀判定：`.test(image).png2` 这类多段后缀
+  // 用子串匹配会被中间的 `.png` 命中，从而误当成真实文件格式。
+  const suffix = name.slice(dot + 1)
+  if (KNOWN_FILE_EXT_RE.test(`.${suffix}`)) return undefined
+  if (PAGE_EXT_RE.test(`.${suffix}`)) return undefined
   const inferred = extFromContentType(contentType)
   return inferred ? `download${inferred}` : undefined
 }
@@ -209,6 +229,31 @@ export function isFileLikeName(name: string): boolean {
 }
 
 /**
+ * URL 末段扩展名是否为「CDN 变换/路由伪后缀」（与桌面端 `url_has_pseudo_extension` 同源）
+ *
+ * 有扩展名，但既不是真实格式白名单、也不是页面/脚本后缀（`down.php`），
+ * 即 `~tplv-xxx-image.image` 里的 `.image` 这类模板标记。
+ *
+ * @example
+ *   isPseudoSuffix('abc~tplv-123-image.image') → true
+ *   isPseudoSuffix('download.php') → false
+ *   isPseudoSuffix('setup.exe') → false
+ */
+function isPseudoSuffix(name: string): boolean {
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0 || dot === name.length - 1) return false
+  // 页面脚本后缀（`down.php`）交给 CD 建议名兜底，不算伪后缀
+  if (PAGE_EXT_RE.test(name)) return false
+  // CDN 变换标记（`a.mp4~tplv-1-image.image`）剥掉 `~` 段后就是真实后缀，
+  // 但末段整体仍是模板地址，必须交给桌面端推断（不能当作真实文件名放行）
+  if (CDN_MARKER_SUFFIX_RE.test(name)) return true
+  // 真实文件格式白名单（`.rar` / `.zip` / `.mp4` …）原样采用，不算伪后缀
+  if (KNOWN_FILE_EXT_RE.test(name.slice(dot))) return false
+  // 其余「有扩展名但非真实格式」即 CDN 变换/路由伪后缀
+  return /^[a-z0-9]{1,12}$/i.test(name.slice(dot + 1))
+}
+
+/**
  * 从 URL 末段提取原始文件名（百分号解码，解码失败保留原样）
  *
  * @example
@@ -217,6 +262,11 @@ export function isFileLikeName(name: string): boolean {
  *   fileNameFromUrl('https://send.now/ccpi6l1c6zb7') → 'ccpi6l1c6zb7'
  */
 export function fileNameFromUrl(url: string): string {
+  return stripCdnTransformMarker(rawFileNameFromUrl(url))
+}
+
+/** 原始 URL 末段（百分号解码，保留 CDN 变换标记） */
+function rawFileNameFromUrl(url: string): string {
   try {
     const u = new URL(url)
     const segs = u.pathname.replace(/\/+$/, '').split('/').filter(Boolean)
@@ -230,6 +280,18 @@ export function fileNameFromUrl(url: string): string {
   } catch {
     return ''
   }
+}
+
+/**
+ * 去掉 CDN 变换标记（`~` 之后的模板参数，与桌面端 `strip_cdn_transform_marker` 同源）
+ *
+ * 字节/阿里等 CDN 的变换规则形如 `原名~tplv-xxx-image.ext`，`~` 之后不是文件名的一部分。
+ * 但 `~` 开头的名字（如 `~$tmp.docx` 缩略名）整体就是一个文件名，不做裁剪。
+ */
+function stripCdnTransformMarker(name: string): string {
+  const pos = name.lastIndexOf('~')
+  if (pos > 0 && name.slice(0, pos).trim()) return name.slice(0, pos)
+  return name
 }
 
 /**
@@ -323,6 +385,11 @@ export function isLowInfoName(name: string | undefined): boolean {
  *     url: 'https://site.com/download.php?id=9',
  *     suggestedName: '真实名字.zip',
  *   }) → '真实名字.zip'（URL 末段是脚本页，回退到 Content-Disposition 建议名）
+ *
+ *   resolvePlainDownloadFileName({
+ *     url: 'https://p3-sign.byteimg.com/x~tplv-1-image.image',
+ *     pageTitle: '在线播放 第11集',
+ *   }) → undefined（URL 末段是 CDN 变换伪后缀，交给桌面端按 URL/CD/CT 推断）
  */
 export function resolvePlainDownloadFileName(opts: {
   url?: string | undefined
@@ -331,8 +398,16 @@ export function resolvePlainDownloadFileName(opts: {
 }): string | undefined {
   const { url, suggestedName, pageTitle } = opts
   if (url) {
+    // CDN 变换标记地址（`a.mp4~tplv-1-image.image`）剥掉 `~` 段后虽像真实文件名，
+    // 但地址本身是模板地址，必须交给桌面端按 CD → URL → CT 推断，不能直接落盘
+    if (CDN_MARKER_SUFFIX_RE.test(rawFileNameFromUrl(url))) return undefined
     const fromUrl = fileNameFromUrl(url)
     if (fromUrl && isFileLikeName(fromUrl)) return sanitizeFileName(fromUrl)
+    // URL 末段是 CDN 变换/路由伪后缀（`~tplv-xxx-image.image`）：扩展端不做任何
+    // 猜测，直接交给桌面端（`sanitize::plain_download_filename` 会剥伪后缀并
+    // 按 Content-Disposition → URL → Content-Type 推断），避免用页面标题拼假名。
+    // 脚本页（`down.php`）不算伪后缀，仍按下方建议名/标题兜底。
+    if (isPseudoSuffix(rawFileNameFromUrl(url))) return undefined
   }
   // 建议名（Content-Disposition）通常带扩展名（`我的电影.mp4`），而 BAD_NAME_RE 里的
   // `.*\.mp4` 会误伤，因此校验主体时先剥扩展名，通过后仍返回完整建议名

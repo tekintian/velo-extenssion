@@ -249,16 +249,36 @@ describe('naming', () => {
     it('非法 URL 返回空串', () => {
       expect(fileNameFromUrl('not-a-url')).toBe('')
     })
+
+    it('剥离 CDN 变换标记（与桌面端 strip_cdn_transform_marker 同源）', () => {
+      expect(fileNameFromUrl('https://x.byteimg.com/a.mp4~tplv-1-image.image')).toBe('a.mp4')
+      expect(fileNameFromUrl('https://x.byteimg.com/x~tplv-1-image.image')).toBe('x')
+    })
+
+    it('纯 ~ 开头名字是完整文件名，不裁剪', () => {
+      expect(fileNameFromUrl('https://x.com/~$tmp.docx')).toBe('~$tmp.docx')
+    })
   })
 
   describe('resolvePlainDownloadFileName', () => {
-    it('URL 末段是 CDN 变换后缀时回退到浏览器建议名', () => {
+    it('URL 末段是 CDN 变换伪后缀时直接交给桌面端（不拼标题假名）', () => {
       expect(
         resolvePlainDownloadFileName({
           url: 'https://p3-sign.byteimg.com/abc~tplv-123-image.image?mime_type=video_mp4',
           suggestedName: '真实的视频.mp4',
+          pageTitle: '在线播放 第11集',
         })
-      ).toBe('真实的视频.mp4')
+      ).toBeUndefined()
+    })
+
+    it('跳转后的下载地址末段是真实文件名时直接采用（ddooo 场景）', () => {
+      expect(
+        resolvePlainDownloadFileName({
+          url: 'https://pcsoftcdnms.ddooo.com/pcsf/wpslsb_200868.rar?time=1797899578483&key=be8708a97b8186eaf50f5ffffc5b8e13',
+          suggestedName: '多多软件站-提供绿色软件和热门单机游戏下载',
+          pageTitle: '多多软件站-提供绿色软件和热门单机游戏下载',
+        })
+      ).toBe('wpslsb_200868.rar')
     })
 
     it('优先使用 URL 末段的真实文件名（send.now 场景）', () => {
@@ -360,6 +380,13 @@ describe('naming', () => {
     it('无法推断扩展名时不干预', () => {
       expect(pseudoUrlFallbackName('https://x.com/a~tplv-1-image.image', 'application/octet-stream')).toBeUndefined()
       expect(pseudoUrlFallbackName('https://x.com/a~tplv-1-image.image', undefined)).toBeUndefined()
+    })
+
+    it('多段后缀按最后一段判定（中间段不能误判为真实格式）', () => {
+      // 最后一个点之后是 `image`（CDN 变换后缀），中间的 `.mp4` 不能让它当成真实文件格式
+      expect(pseudoUrlFallbackName('https://x.com/v.mp4~tplv-1-image.image', 'video/mp4')).toBe('download.mp4')
+      // 最后一个点之后是 `php2`（伪后缀），中间的 `.jpg` 同理不能放行
+      expect(pseudoUrlFallbackName('https://x.com/a.jpg.thumb.php2', 'video/mp4')).toBe('download.mp4')
     })
   })
 
